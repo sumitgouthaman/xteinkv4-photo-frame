@@ -1,0 +1,32 @@
+# PlatformIO / ESP32 build & auto-cloned SDK
+.pio/
+.cache/
+.dummy/
+freeink-sdk/
+platformio.local.ini
+sdkconfig.*
+*.bin
+*.elf
+*.map
+
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Local SD-card test folders & generated configs
+/images/
+/processed/
+/photo_frame.toml
+
+# Editors & OS metadata
+.DS_Store
+._*
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

@@ -1,0 +1,74 @@
+# Xteink X4 E-Ink Photo Frame
+
+Minimal, battery-focused custom firmware and `uv` SD-card reconciliation tool that turns an **Xteink X4** (`ESP32-C3`, plus optional targets for `X4 Classic` / `X4 Pro`) into a dedicated black-and-white (or 4-tone grayscale) digital photo frame.
+
+## SD Card Layout
+
+```text
+<SD_CARD_ROOT>/
+├── images/             # Drop your raw JPG / PNG / WebP / GIF / TIFF photos here
+├── processed/          # Auto-managed by sync_images.py (panel-ready 800x480 BMPs)
+├── photo_frame.toml    # Auto-created config file (dithering, interval, orientation, etc.)
+└── sync_images.py      # (Optional) copy tools/sync_images.py right onto the SD card
+```
+
+## 1. Prepare & Reconcile Photos (with `uv`)
+
+You only need [`uv`](https://docs.astral.sh/uv/) installed — dependencies (`pillow`, `numpy`) are fetched automatically in an isolated cache with zero setup:
+
+```bash
+uv run tools/sync_images.py /path/to/sdcard
+```
+
+*(If you copy `tools/sync_images.py` onto the root of your SD card, you can simply run `uv run /path/to/sdcard/sync_images.py` with no path arguments.)*
+
+### What `sync_images.py` does:
+1. Creates `images/`, `processed/`, and a commented `photo_frame.toml` on first run.
+2. Converts new or modified photos in `images/` into `800×480` panel-ready `.bmp` files in `processed/` (which you can also preview directly in Finder / Explorer).
+3. Skips already up-to-date images, automatically deletes stale files from `processed/` when you remove photos from `images/`, and re-converts all photos automatically whenever you change dithering or framing settings.
+
+### Useful CLI Overrides (or edit `photo_frame.toml`):
+
+```bash
+# Try Floyd-Steinberg or Jarvis dithering instead of the default Atkinson:
+uv run tools/sync_images.py /path/to/sdcard --dither floyd-steinberg
+
+# Use 4-tone hardware grayscale instead of crisp 1-bit B&W:
+uv run tools/sync_images.py /path/to/sdcard --color-mode gray4 --dither atkinson
+
+# Mount horizontally in landscape and letterbox instead of cropping:
+uv run tools/sync_images.py /path/to/sdcard --orientation landscape --fit contain
+
+# Cycle every 15 mins for 10 hours, then cut battery power (0 uA) overnight:
+uv run tools/sync_images.py /path/to/sdcard --interval-minutes 15 --auto-off-hours 10
+```
+
+Supported `--dither` modes: `atkinson` (default), `floyd-steinberg`, `jarvis`, `stucki`, `sierra`, `sierra-lite`, `bayer4`, `bayer8`, `none`.
+
+## 2. Backup & Flash Firmware
+
+### Step A: Back up your current flash (optional, recommended once)
+With your X4 awake and connected over USB-C:
+
+```bash
+uvx --from esptool esptool.py --chip esp32c3 read_flash 0x0 0x1000000 x4_backup.bin
+```
+
+### Step B: Build & flash with PlatformIO
+[`scripts/ensure_sdk.py`](./scripts/ensure_sdk.py) automatically clones [`Free-Ink/freeink-sdk`](https://github.com/Free-Ink/freeink-sdk) on first build:
+
+```bash
+uvx --from platformio pio run -e xteink_x4 --target upload
+```
+
+*(Alternatively, run `uvx --from platformio pio run -e xteink_x4` to build `.pio/build/xteink_x4/firmware.bin`, then flash it in Chrome/Edge via `https://crosspointreader.com/#flash-tools` → **Custom .bin**.)*
+
+## 3. Physical Button Controls on the X4
+
+* **Turn ON (from 0 µA power-off):** Press the side **Power** button.
+* **Skip to next photo immediately:** Short-tap the side **Power** button (also resets the 15-minute timer).
+* **Turn completely OFF (`0 µA` battery draw):** Hold the side **Power** button for ~1.5 seconds while running.
+
+## License
+
+MIT License — see [LICENSE](./LICENSE).
