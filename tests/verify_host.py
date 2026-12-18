@@ -527,7 +527,102 @@ int main(int argc, char** argv) {
         check=True,
     )
     subprocess.run([str(exe), str(sd_dir)], check=True)
-    print("[PASS] C++ firmware host compile & runtime simulation passed.")
+    print("[PASS] C++ firmware host compile & runtime simulation passed.\n")
+
+
+def test_release_version_resolver() -> None:
+    print("=== [3/3] Testing scripts/resolve_release_version.py ===")
+    import sys
+
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import resolve_release_version as rrv
+
+    # 1. No prior vX.Y.Z tags -> starts at v0.1.0 with dated title
+    tag, prev, title = rrv.resolve_release(
+        [],
+        github_ref="refs/heads/main",
+        github_sha="aaa111",
+        commit_message="Initial release",
+        release_date="2026-12-18",
+    )
+    assert (tag, prev, title) == (
+        "v0.1.0",
+        "",
+        "Xteink X4 Photo Frame v0.1.0 (2026-12-18)",
+    )
+
+    refs = [
+        [
+            {"ref": "refs/tags/latest", "object": {"sha": "old"}},
+            {"ref": "refs/tags/v0.1.0", "object": {"sha": "aaa111"}},
+        ]
+    ]
+
+    # 2. Idempotent re-run on already-tagged commit SHA -> reuses v0.1.0 without bumping
+    tag, prev, _ = rrv.resolve_release(
+        refs,
+        github_ref="refs/heads/main",
+        github_sha="aaa111",
+        commit_message="feat: would otherwise bump minor",
+        release_date="2026-12-18",
+    )
+    assert (tag, prev) == ("v0.1.0", "")
+
+    # 3. Default push -> patch bump v0.1.1
+    tag, prev, title = rrv.resolve_release(
+        refs,
+        github_ref="refs/heads/main",
+        github_sha="bbb222",
+        commit_message="fix: tweak contrast defaults",
+        release_date="2026-12-19",
+    )
+    assert (tag, prev, title) == (
+        "v0.1.1",
+        "v0.1.0",
+        "Xteink X4 Photo Frame v0.1.1 (2026-12-19)",
+    )
+
+    # 4. feat: commit -> minor bump v0.2.0
+    refs_011 = refs + [[{"ref": "refs/tags/v0.1.1", "object": {"sha": "bbb222"}}]]
+    tag, prev, _ = rrv.resolve_release(
+        refs_011,
+        github_ref="refs/heads/main",
+        github_sha="ccc333",
+        commit_message="feat(dither): add ordered halftone preset",
+        release_date="2026-12-20",
+    )
+    assert (tag, prev) == ("v0.2.0", "v0.1.1")
+
+    # 5. Breaking change -> major bump v1.0.0
+    refs_020 = refs_011 + [[{"ref": "refs/tags/v0.2.0", "object": {"sha": "ccc333"}}]]
+    tag, prev, _ = rrv.resolve_release(
+        refs_020,
+        github_ref="refs/heads/main",
+        github_sha="ddd444",
+        commit_message="feat!: new manifest schema",
+        release_date="2026-12-21",
+    )
+    assert (tag, prev) == ("v1.0.0", "v0.2.0")
+
+    # 6. Manual workflow_dispatch input override (with or without leading 'v')
+    tag, prev, _ = rrv.resolve_release(
+        refs_020,
+        github_ref="refs/heads/main",
+        input_version="1.2.0",
+        github_sha="eee555",
+        release_date="2026-12-22",
+    )
+    assert (tag, prev) == ("v1.2.0", "v0.2.0")
+
+    # 7. Explicit pushed git tag refs/tags/v2.0.0
+    tag, prev, _ = rrv.resolve_release(
+        refs_020,
+        github_ref="refs/tags/v2.0.0",
+        github_sha="fff666",
+        release_date="2026-12-23",
+    )
+    assert (tag, prev) == ("v2.0.0", "v0.2.0")
+    print("[PASS] Semantic release version & dated title resolver tests passed.")
 
 
 def main() -> int:
@@ -536,6 +631,7 @@ def main() -> int:
         tmp_path = Path(tmp)
         sd_dir = test_python_sync_script(tmp_path)
         test_cpp_firmware_host(tmp_path, sdk_dir, sd_dir)
+    test_release_version_resolver()
     print("\nAll verification checks passed!")
     return 0
 

@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version tag override (e.g. v1.0.0). Leave empty to auto-increment."
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -110,8 +115,6 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v6
-        with:
-          sparse-checkout: tools/sync_images.py
 
       - name: Download built firmware binaries
         uses: actions/download-artifact@v8
@@ -129,12 +132,29 @@ jobs:
           )
           ls -lh dist/
 
+      - name: Resolve semantic version & release title
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/v" > tags.json
+          COMMIT_MSG="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq .commit.message)"
+          COMMIT_DATE="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}" --jq '.commit.committer.date[0:10]')"
+          REFS_JSON_PATH="tags.json" \
+          COMMIT_MESSAGE="${COMMIT_MSG}" \
+          RELEASE_DATE="${COMMIT_DATE}" \
+          python3 scripts/resolve_release_version.py
+
       - name: Publish or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          TITLE: ${{ steps.version.outputs.title }}
         run: |
           set -euo pipefail
-          SHORT_SHA="${GITHUB_SHA::7}"
 
           cat <<'EOF' > release_notes.md
           ### Downloads
@@ -151,30 +171,23 @@ jobs:
           ```
           EOF
 
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            TITLE="Xteink X4 Photo Frame ${TAG}"
-            if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-              gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --title "$TITLE" --notes-file release_notes.md --latest
-              gh release upload "$TAG" dist/* -R "${GITHUB_REPOSITORY}" --clobber
-            else
-              gh release create "$TAG" dist/* -R "${GITHUB_REPOSITORY}" --title "$TITLE" --notes-file release_notes.md --latest
-            fi
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --title "$TITLE" --latest
+            gh release upload "$TAG" dist/* -R "${GITHUB_REPOSITORY}" --clobber
+          elif [[ -n "$PREV_TAG" ]]; then
+            gh release create "$TAG" dist/* \
+              -R "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "$TITLE" \
+              --generate-notes \
+              --notes-start-tag "$PREV_TAG" \
+              --notes "$(cat release_notes.md)" \
+              --latest
           else
-            TAG="latest"
-            TITLE="Latest Build (${SHORT_SHA})"
-            printf "\n_Automated build from \`main\` commit %s._\n" "${GITHUB_SHA}" >> release_notes.md
-
-            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
-              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" -f sha="${GITHUB_SHA}" -F force=true >/dev/null
-            else
-              gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" >/dev/null
-            fi
-
-            if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-              gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --target "$GITHUB_SHA" --title "$TITLE" --notes-file release_notes.md --latest
-              gh release upload "$TAG" dist/* -R "${GITHUB_REPOSITORY}" --clobber
-            else
-              gh release create "$TAG" dist/* -R "${GITHUB_REPOSITORY}" --title "$TITLE" --notes-file release_notes.md --latest
-            fi
+            gh release create "$TAG" dist/* \
+              -R "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "$TITLE" \
+              --notes-file release_notes.md \
+              --latest
           fi
