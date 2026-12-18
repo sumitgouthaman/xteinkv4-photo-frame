@@ -1,5 +1,7 @@
 # Xteink X4 E-Ink Photo Frame
 
+[![Build & Test](https://github.com/sumitgouthaman/xteinkv4-photo-frame/actions/workflows/build.yml/badge.svg)](https://github.com/sumitgouthaman/xteinkv4-photo-frame/actions/workflows/build.yml)
+
 Minimal, battery-focused custom firmware and `uv` SD-card reconciliation tool that turns an **Xteink X4** (`ESP32-C3`, plus optional targets for `X4 Classic` / `X4 Pro`) into a dedicated black-and-white (or 4-tone grayscale) digital photo frame.
 
 ## SD Card Layout
@@ -54,20 +56,33 @@ With your X4 awake and connected over USB-C:
 uvx --from esptool esptool.py --chip esp32c3 read_flash 0x0 0x1000000 x4_backup.bin
 ```
 
-### Step B: Build & flash with PlatformIO
+### Step B (Option 1): Flash prebuilt `firmware.bin` from GitHub Actions (no PlatformIO needed)
+1. Download the `firmware-xteink-x4` artifact zip from the latest [GitHub Actions run](https://github.com/sumitgouthaman/xteinkv4-photo-frame/actions/workflows/build.yml) and unzip `firmware.bin`.
+2. Flash in Chrome/Edge via [crosspointreader.com/#flash-tools](https://crosspointreader.com/#flash-tools) → **Custom .bin**, or via CLI:
+   ```bash
+   uvx --from esptool esptool.py --chip esp32c3 --baud 921600 write_flash 0x10000 firmware.bin
+   ```
+
+### Step B (Option 2): Build & flash locally with PlatformIO
 [`scripts/ensure_sdk.py`](./scripts/ensure_sdk.py) automatically clones [`Free-Ink/freeink-sdk`](https://github.com/Free-Ink/freeink-sdk) on first build:
 
 ```bash
 uvx --from platformio pio run -e xteink_x4 --target upload
 ```
 
-*(Alternatively, run `uvx --from platformio pio run -e xteink_x4` to build `.pio/build/xteink_x4/firmware.bin`, then flash it in Chrome/Edge via `https://crosspointreader.com/#flash-tools` → **Custom .bin**.)*
-
 ## 3. Physical Button Controls on the X4
 
 * **Turn ON (from 0 µA power-off):** Press the side **Power** button.
 * **Skip to next photo immediately:** Short-tap the side **Power** button (also resets the 15-minute timer).
 * **Turn completely OFF (`0 µA` battery draw):** Hold the side **Power** button for ~1.5 seconds while running.
+
+## 4. Running Host Tests
+
+To run the end-to-end Python image-sync tests and C++20 host firmware simulation (requires `uv` and a C++20 compiler such as `g++`):
+
+```bash
+python3 tests/verify_host.py
+```
 
 ## License
 

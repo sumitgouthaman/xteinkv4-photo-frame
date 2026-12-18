@@ -1,0 +1,88 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    name: Host Python & C++20 Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Run sync_images.py & C++20 firmware simulation tests
+        run: python3 tests/verify_host.py
+
+  firmware:
+    name: Build Firmware (${{ matrix.env }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - env: xteink_x4
+            artifact: firmware-xteink-x4
+          - env: xteink_x4_classic
+            artifact: firmware-xteink-x4-classic
+          - env: xteink_x4_pro
+            artifact: firmware-xteink-x4-pro
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Fetch FreeInk SDK
+        run: git clone --depth 1 https://github.com/Free-Ink/freeink-sdk.git freeink-sdk
+
+      - name: Install PlatformIO Core (pioarduino)
+        run: |
+          uv pip install --system -U https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.1.19.zip
+          uv pip install --system -U \
+            "littlefs-python>=0.16.0" "fatfs-ng>=0.1.14" "pyyaml>=6.0.2" \
+            "rich-click>=1.8.6" "zopfli>=0.2.2" "intelhex>=2.3.0" "rich>=14.0.0" \
+            "urllib3<2" "cryptography>=45.0.3" "certifi>=2025.8.3" "ecdsa>=0.19.1" \
+            "bitstring>=4.3.1" "reedsolo>=1.5.3,<1.8" "esp-idf-size>=2.0.0" \
+            "esp-coredump>=1.14.0"
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-v1-${{ runner.os }}-${{ matrix.env }}-${{ hashFiles('platformio.ini') }}
+          restore-keys: pio-v1-${{ runner.os }}-${{ matrix.env }}-
+
+      - name: Install PlatformIO environment packages
+        run: |
+          set -euo pipefail
+          pio pkg install -e ${{ matrix.env }}
+          if [ -x ~/.platformio/penv/bin/python ]; then
+            uv pip install --python ~/.platformio/penv/bin/python "pioarduino==6.1.19"
+          fi
+
+      - name: Compile ${{ matrix.env }} firmware
+        run: pio run -e ${{ matrix.env }}
+
+      - name: Upload firmware.bin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: .pio/build/${{ matrix.env }}/firmware.bin
+          if-no-files-found: error
