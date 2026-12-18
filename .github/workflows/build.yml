@@ -71,7 +71,7 @@ jobs:
             "esp-coredump>=1.14.0"
 
       - name: Cache PlatformIO packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.platformio
           key: pio-v1-${{ runner.os }}-${{ matrix.env }}-${{ hashFiles('platformio.ini') }}
