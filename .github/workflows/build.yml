@@ -111,7 +111,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          sparse-checkout: tools/sync_images.py
 
       - name: Download built firmware binaries
         uses: actions/download-artifact@v8
@@ -154,26 +154,27 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
             TITLE="Xteink X4 Photo Frame ${TAG}"
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md --latest
-              gh release upload "$TAG" dist/* --clobber
+            if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --title "$TITLE" --notes-file release_notes.md --latest
+              gh release upload "$TAG" dist/* -R "${GITHUB_REPOSITORY}" --clobber
             else
-              gh release create "$TAG" dist/* --title "$TITLE" --notes-file release_notes.md --latest
+              gh release create "$TAG" dist/* -R "${GITHUB_REPOSITORY}" --title "$TITLE" --notes-file release_notes.md --latest
             fi
           else
             TAG="latest"
             TITLE="Latest Build (${SHORT_SHA})"
             printf "\n_Automated build from \`main\` commit %s._\n" "${GITHUB_SHA}" >> release_notes.md
 
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -f "$TAG" "$GITHUB_SHA"
-            git push -f origin "refs/tags/$TAG"
-
-            if gh release view "$TAG" >/dev/null 2>&1; then
-              gh release edit "$TAG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file release_notes.md --latest
-              gh release upload "$TAG" dist/* --clobber
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" -f sha="${GITHUB_SHA}" -F force=true >/dev/null
             else
-              gh release create "$TAG" dist/* --title "$TITLE" --notes-file release_notes.md --latest
+              gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" >/dev/null
+            fi
+
+            if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --target "$GITHUB_SHA" --title "$TITLE" --notes-file release_notes.md --latest
+              gh release upload "$TAG" dist/* -R "${GITHUB_REPOSITORY}" --clobber
+            else
+              gh release create "$TAG" dist/* -R "${GITHUB_REPOSITORY}" --title "$TITLE" --notes-file release_notes.md --latest
             fi
           fi
