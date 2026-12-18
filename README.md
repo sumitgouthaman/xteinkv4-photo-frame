@@ -56,11 +56,11 @@ With your X4 awake and connected over USB-C:
 uvx --from esptool esptool.py --chip esp32c3 read_flash 0x0 0x1000000 x4_backup.bin
 ```
 
-### Step B (Option 1): Flash prebuilt `firmware.bin` from GitHub Actions (no PlatformIO needed)
-1. Download the `firmware-xteink-x4` artifact zip from the latest [GitHub Actions run](https://github.com/sumitgouthaman/xteinkv4-photo-frame/actions/workflows/build.yml) and unzip `firmware.bin`.
-2. Flash in Chrome/Edge via [crosspointreader.com/#flash-tools](https://crosspointreader.com/#flash-tools) → **Custom .bin**, or via CLI:
+### Step B (Option 1): Flash prebuilt `.bin` from GitHub Releases (no PlatformIO needed)
+1. Download **`xteink-x4-photo-frame.bin`** directly from the [Latest Release](https://github.com/sumitgouthaman/xteinkv4-photo-frame/releases/latest) *(no unzipping required; `sync_images.py` is also attached there for convenience)*.
+2. Flash in Chrome/Edge via [crosspointreader.com/#flash-tools](https://crosspointreader.com/#flash-tools) (**X4** → **Custom .bin**), or via CLI:
    ```bash
-   uvx --from esptool esptool.py --chip esp32c3 --baud 921600 write_flash 0x10000 firmware.bin
+   uvx --from esptool esptool.py --chip esp32c3 --baud 921600 write_flash 0x10000 xteink-x4-photo-frame.bin
    ```
 
 ### Step B (Option 2): Build & flash locally with PlatformIO
