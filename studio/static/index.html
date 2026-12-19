@@ -214,17 +214,22 @@
                 <button type="button" class="link-btn" id="btn-reset-crop">Reset crop</button>
               </div>
 
-              <div class="segmented" role="group" aria-label="Fit mode">
-                <button type="button" class="seg-btn" id="fit-cover" data-fit="cover">Cover (fill screen)</button>
-                <button type="button" class="seg-btn" id="fit-contain" data-fit="contain">Contain (letterbox)</button>
+              <div class="segmented" role="group" aria-label="Zoom presets">
+                <button type="button" class="seg-btn" id="btn-zoom-contain">Contain (-1.0)</button>
+                <button type="button" class="seg-btn" id="btn-zoom-cover">Cover (0.0)</button>
               </div>
 
               <div id="cover-controls" class="sub-controls">
                 <label class="slider-row" for="slider-zoom">
                   <span class="slider-label">Zoom</span>
-                  <span class="slider-val" id="val-zoom">1.00×</span>
-                  <input type="range" id="slider-zoom" min="1.0" max="4.0" step="0.02" value="1.0" data-default="1.0" />
+                  <span class="slider-val" id="val-zoom">0.00 · Cover</span>
+                  <input type="range" id="slider-zoom" min="-1.0" max="3.0" step="0.02" value="0.0" data-default="0.0" />
                 </label>
+                <div class="zoom-scale-marks" aria-hidden="true">
+                  <span class="mark-contain">Contain (-1)</span>
+                  <span class="mark-cover">Cover (0)</span>
+                  <span class="mark-max">+3×</span>
+                </div>
               </div>
 
               <div id="contain-controls" class="sub-controls hidden">
@@ -460,12 +465,9 @@
               <option value="none">None</option>
             </select>
           </label>
-          <label class="select-row" for="def-fit">
-            <span>Fit mode</span>
-            <select id="def-fit">
-              <option value="cover">Cover (fill screen)</option>
-              <option value="contain">Contain (letterbox)</option>
-            </select>
+          <label class="field-compact" for="def-zoom">
+            <span>Default zoom (-1 = Contain, 0 = Cover)</span>
+            <input type="number" id="def-zoom" min="-1.0" max="3.0" step="0.05" value="0.0" />
           </label>
           <label class="select-row" for="def-background">
             <span>Letterbox background</span>
@@ -536,6 +538,10 @@
         <label class="checkbox-row" for="chk-apply-include-tone">
           <input type="checkbox" id="chk-apply-include-tone" checked />
           <span>Include tone sliders (brightness, contrast, gamma, sharpen, auto-contrast, dither strength, invert)</span>
+        </label>
+        <label class="checkbox-row" for="chk-apply-include-zoom">
+          <input type="checkbox" id="chk-apply-include-zoom" />
+          <span>Also copy zoom level (e.g. Contain / Cover framing)</span>
         </label>
         <label class="checkbox-row" for="chk-apply-save-default">
           <input type="checkbox" id="chk-apply-save-default" checked />

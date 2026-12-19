@@ -138,12 +138,14 @@ def create_app(sd_root: Path) -> FastAPI:
         if not isinstance(style_patch, dict):
             raise HTTPException(status_code=400, detail="Invalid style payload")
         include_tone = bool(body.get("include_tone", True))
+        include_zoom = bool(body.get("include_zoom", False))
         save_as_default = bool(body.get("save_as_default", False))
         try:
             return await asyncio.to_thread(
                 manager.apply_style_to_all,
                 style_patch,
                 include_tone=include_tone,
+                include_zoom=include_zoom,
                 save_as_default=save_as_default,
             )
         except ValueError as exc:
@@ -175,6 +177,7 @@ def create_app(sd_root: Path) -> FastAPI:
     @app.get("/api/images/{image_id}/preview")
     async def preview_image(
         image_id: str,
+        v: str | None = Query(default=None),
         color_mode: str | None = Query(default=None),
         dither: str | None = Query(default=None),
         dither_strength: float | None = Query(default=None),
@@ -210,6 +213,23 @@ def create_app(sd_root: Path) -> FastAPI:
             "sharpen": sharpen,
             "invert": invert,
         }
+        has_overrides = any(val is not None for val in overrides.values())
+        cache_header = (
+            "private, max-age=86400, immutable" if (v and not has_overrides) else "no-store"
+        )
+
+        if not has_overrides:
+            try:
+                fast_png = await asyncio.to_thread(manager.get_saved_bmp_preview_png, image_id)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            if fast_png is not None:
+                return Response(
+                    content=fast_png,
+                    media_type="image/png",
+                    headers={"Cache-Control": cache_header},
+                )
+
         try:
             gray_bytes, w, h, eff = await asyncio.to_thread(
                 manager.get_framed_grayscale,
@@ -239,7 +259,7 @@ def create_app(sd_root: Path) -> FastAPI:
         return Response(
             content=png_bytes,
             media_type="image/png",
-            headers={"Cache-Control": "no-store"},
+            headers={"Cache-Control": cache_header},
         )
 
     @app.get("/api/images/{image_id}/source")

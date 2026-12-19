@@ -407,9 +407,12 @@ code {
 
 .gallery-grid {
   flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  grid-auto-rows: max-content;
+  align-items: start;
   gap: 14px;
   align-content: start;
   padding-right: 4px;
@@ -418,8 +421,8 @@ code {
 
 .photo-card {
   position: relative;
-  display: flex;
-  flex-direction: column;
+  display: block;
+  width: 100%;
   background: var(--surface);
   border: 1.5px solid var(--border);
   border-radius: var(--radius-md);
@@ -442,6 +445,7 @@ code {
 
 .photo-thumb-wrap {
   position: relative;
+  width: 100%;
   background: #e9e5dc;
   display: grid;
   place-items: center;
@@ -979,6 +983,31 @@ input[type="number"]:focus {
   cursor: pointer;
 }
 
+.zoom-scale-marks {
+  position: relative;
+  height: 14px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-muted);
+  margin-top: -2px;
+}
+
+.zoom-scale-marks .mark-contain {
+  position: absolute;
+  left: 0;
+}
+
+.zoom-scale-marks .mark-cover {
+  position: absolute;
+  left: 25%;
+  transform: translateX(-50%);
+}
+
+.zoom-scale-marks .mark-max {
+  position: absolute;
+  right: 0;
+}
+
 .toggle-pair {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1268,12 +1297,14 @@ input[type="number"]:focus {
 .dither-cards-row {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  grid-auto-rows: max-content;
+  align-items: start;
   gap: 12px;
 }
 
 .dither-tile {
-  display: flex;
-  flex-direction: column;
+  display: block;
+  width: 100%;
   background: var(--surface);
   border: 2px solid var(--border);
   border-radius: var(--radius-md);
@@ -1330,6 +1361,7 @@ input[type="number"]:focus {
 
 .dither-tile-media {
   position: relative;
+  width: 100%;
   background: #e9e5dc;
   aspect-ratio: 3 / 5;
   overflow: hidden;
