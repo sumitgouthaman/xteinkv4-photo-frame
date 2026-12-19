@@ -83,13 +83,19 @@ im2.save(imgs / "album" / "02_shape.png")
         check=True,
     )
 
-    # 3. Default 1-bit Atkinson conversion
-    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir)], check=True)
+    # 3. Default 4-gray Floyd-Steinberg conversion
+    default_out = subprocess.run(
+        ["uv", "run", str(SYNC_SCRIPT), str(sd_dir)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "[gray4, dither=floyd-steinberg," in default_out, default_out
     proc = sd_dir / "processed"
     bmps = sorted(p.name for p in proc.glob("*.bmp"))
     assert bmps == ["01_portrait.bmp", "album__02_shape.bmp"], f"Unexpected BMPs: {bmps}"
     for name in bmps:
-        assert (proc / name).stat().st_size == 48062
+        assert (proc / name).stat().st_size == 192118
 
     # 4. Incremental no-op run
     out = subprocess.run(
@@ -100,32 +106,56 @@ im2.save(imgs / "album" / "02_shape.png")
     ).stdout
     assert "0 converted, 2 up-to-date, 0 removed" in out, out
 
-    # 5. Exercise additional dithering modes & 4-gray output
-    for dither in ("floyd-steinberg", "bayer8", "none"):
-        subprocess.run(
-            ["uv", "run", str(SYNC_SCRIPT), str(sd_dir), "--dither", dither],
-            check=True,
-        )
-    bw_first = (proc / "01_portrait.bmp").read_bytes()
-
+    # 5. Exercise --compare mode (both single-file and SD-root) and verify processed/ is untouched
+    single_cmp_dir = tmp_root / "single_cmp"
     subprocess.run(
-        ["uv", "run", str(SYNC_SCRIPT), str(sd_dir), "--color-mode", "gray4", "--dither", "atkinson"],
+        [
+            "uv",
+            "run",
+            str(SYNC_SCRIPT),
+            str(sd_dir / "images" / "01_portrait.jpg"),
+            "--compare",
+            "--compare-dir",
+            str(single_cmp_dir),
+        ],
         check=True,
     )
+    single_sheet = single_cmp_dir / "01_portrait_compare.png"
+    assert single_sheet.is_file() and single_sheet.stat().st_size > 100_000
+
+    subprocess.run(
+        ["uv", "run", str(SYNC_SCRIPT), str(sd_dir), "--compare", "--orientation", "landscape"],
+        check=True,
+    )
+    cmp_sheets = sorted(p.name for p in (sd_dir / "comparisons").glob("*.png"))
+    assert cmp_sheets == ["01_portrait_compare.png", "album__02_shape_compare.png"], cmp_sheets
+    assert sorted(p.name for p in proc.glob("*.bmp")) == ["01_portrait.bmp", "album__02_shape.bmp"]
+
+    # 6. Exercise 1-bit B&W dithering modes
+    for dither in ("stucki", "atkinson", "bayer8", "none"):
+        subprocess.run(
+            ["uv", "run", str(SYNC_SCRIPT), str(sd_dir), "--color-mode", "bw", "--dither", dither],
+            check=True,
+        )
+    assert (proc / "01_portrait.bmp").stat().st_size == 48062
+    bw_first = (proc / "01_portrait.bmp").read_bytes()
+
+    # Restore default gray4 + floyd-steinberg
+    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir)], check=True)
     assert (proc / "album__02_shape.bmp").stat().st_size == 192118
 
-    # 6. Test stale file pruning when a source image is deleted, then restore mixed 1-bit + 4-gray
+    # 7. Test stale file pruning when a source image is deleted, then keep mixed 1-bit + 4-gray
     extra_img = sd_dir / "images" / "99_temp.png"
     shutil.copy2(sd_dir / "images" / "album" / "02_shape.png", extra_img)
-    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir), "--color-mode", "gray4"], check=True)
+    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir)], check=True)
     assert (proc / "99_temp.bmp").is_file()
     extra_img.unlink()
-    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir), "--color-mode", "gray4"], check=True)
+    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir)], check=True)
     assert not (proc / "99_temp.bmp").exists()
 
     # Keep image 0 as 1-bit B&W and image 1 as 4-gray so the C++ firmware test exercises both paths!
     (proc / "01_portrait.bmp").write_bytes(bw_first)
-    print("[PASS] tools/sync_images.py reconciliation & dithering checks passed.\n")
+    print("[PASS] tools/sync_images.py reconciliation, compare grid & dithering checks passed.\n")
     return sd_dir
 
 

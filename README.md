@@ -10,6 +10,7 @@ Minimal, battery-focused custom firmware and `uv` SD-card reconciliation tool th
 <SD_CARD_ROOT>/
 ├── images/             # Drop your raw JPG / PNG / WebP / GIF / TIFF photos here
 ├── processed/          # Auto-managed by sync_images.py (panel-ready 800x480 BMPs)
+├── comparisons/        # Created on demand by --compare (giant 1:1 option grid PNGs)
 ├── photo_frame.toml    # Auto-created config file (dithering, interval, orientation, etc.)
 └── sync_images.py      # (Optional) copy tools/sync_images.py right onto the SD card
 ```
@@ -25,18 +26,30 @@ uv run tools/sync_images.py /path/to/sdcard
 *(If you copy `tools/sync_images.py` onto the root of your SD card, you can simply run `uv run /path/to/sdcard/sync_images.py` with no path arguments.)*
 
 ### What `sync_images.py` does:
-1. Creates `images/`, `processed/`, and a commented `photo_frame.toml` on first run.
+1. Creates `images/`, `processed/`, and a commented `photo_frame.toml` on first run (defaulting to **`gray4` 4-tone grayscale + `floyd-steinberg` dithering** for natural photographs).
 2. Converts new or modified photos in `images/` into `800×480` panel-ready `.bmp` files in `processed/` (which you can also preview directly in Finder / Explorer).
 3. Skips already up-to-date images, automatically deletes stale files from `processed/` when you remove photos from `images/`, and re-converts all photos automatically whenever you change dithering or framing settings.
+
+### Compare All Processing Combinations (`--compare`):
+
+Not sure which dithering algorithm, color mode, framing, or gamma looks best on your photos? Generate a giant 1:1 native-resolution comparison grid PNG (`114` panels per photo: `6` framing/histogram references + `108` color-mode × tone-profile × dither combinations, each labeled with its exact CLI flags) into `comparisons/`:
+
+```bash
+# Generate giant comparison grid PNGs for every photo in <sdcard>/images/:
+uv run tools/sync_images.py /path/to/sdcard --compare
+
+# Or test a single photo file directly (writes next to it in ./comparisons/):
+uv run tools/sync_images.py /path/to/photo.jpg --compare
+```
 
 ### Useful CLI Overrides (or edit `photo_frame.toml`):
 
 ```bash
-# Try Floyd-Steinberg or Jarvis dithering instead of the default Atkinson:
-uv run tools/sync_images.py /path/to/sdcard --dither floyd-steinberg
+# Switch from default 4-tone grayscale (gray4 + floyd-steinberg) to crisp 1-bit B&W:
+uv run tools/sync_images.py /path/to/sdcard --color-mode bw --dither stucki
 
-# Use 4-tone hardware grayscale instead of crisp 1-bit B&W:
-uv run tools/sync_images.py /path/to/sdcard --color-mode gray4 --dither atkinson
+# Classic high-contrast Macintosh / newspaper 1-bit Atkinson look:
+uv run tools/sync_images.py /path/to/sdcard --color-mode bw --dither atkinson
 
 # Mount horizontally in landscape and letterbox instead of cropping:
 uv run tools/sync_images.py /path/to/sdcard --orientation landscape --fit contain
@@ -45,7 +58,7 @@ uv run tools/sync_images.py /path/to/sdcard --orientation landscape --fit contai
 uv run tools/sync_images.py /path/to/sdcard --interval-minutes 15 --auto-off-hours 10
 ```
 
-Supported `--dither` modes: `atkinson` (default), `floyd-steinberg`, `jarvis`, `stucki`, `sierra`, `sierra-lite`, `bayer4`, `bayer8`, `none`.
+Supported `--dither` modes: `floyd-steinberg` (default), `stucki`, `jarvis`, `sierra`, `sierra-lite`, `atkinson`, `bayer8`, `bayer4`, `none`.
 
 ## 2. Backup & Flash Firmware
 
