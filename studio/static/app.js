@@ -1,0 +1,1150 @@
+/* Xteink X4 Photo Frame Studio — Frontend Application (Vanilla JS) */
+
+(() => {
+  "use strict";
+
+  const DITHER_MODES = [
+    { id: "floyd-steinberg", label: "Floyd-Steinberg" },
+    { id: "stucki", label: "Stucki" },
+    { id: "jarvis", label: "Jarvis" },
+    { id: "sierra", label: "Sierra" },
+    { id: "sierra-lite", label: "Sierra Lite" },
+    { id: "atkinson", label: "Atkinson" },
+    { id: "bayer8", label: "Bayer 8×8" },
+    { id: "bayer4", label: "Bayer 4×4" },
+    { id: "none", label: "None" },
+  ];
+
+  const COLOR_MODES = ["gray4", "bw"];
+
+  const appState = {
+    data: null,
+    selectedId: null,
+    syncCount: 0,
+    is1to1: false,
+    gridOpen: false,
+    gridZoomMode: "fit",
+    gridPanX: 0.5,
+    gridPanY: 0.5,
+    gridRenderToken: 0,
+    sourceCache: new Map(), // key: `${id}:${rotation}` -> HTMLImageElement
+    pendingPatch: {},
+    patchTimer: null,
+    activeDrag: null,
+    gridDrag: null,
+    dropDepth: 0,
+  };
+
+  // DOM helper
+  const $ = (id) => document.getElementById(id);
+
+  function setSyncStatus(mode, text) {
+    const pill = $("sync-status-pill");
+    const label = $("sync-status-text");
+    pill.dataset.state = mode;
+    label.textContent = text;
+  }
+
+  function beginSync(labelText = "Syncing to /processed…") {
+    appState.syncCount += 1;
+    setSyncStatus("syncing", labelText);
+  }
+
+  function endSync(errorMsg = null) {
+    appState.syncCount = Math.max(0, appState.syncCount - 1);
+    if (errorMsg) {
+      setSyncStatus("error", "Sync error");
+      showToast(errorMsg, true);
+      return;
+    }
+    if (appState.syncCount === 0 && appState.data) {
+      const n = appState.data.images.length;
+      setSyncStatus("synced", `Synced · ${n} ${n === 1 ? "photo" : "photos"}`);
+    }
+  }
+
+  function showToast(message, isError = false) {
+    const stack = $("toast-stack");
+    const el = document.createElement("div");
+    el.className = isError ? "toast error" : "toast";
+    el.textContent = message;
+    stack.appendChild(el);
+    window.setTimeout(() => {
+      el.style.transition = "opacity 200ms ease";
+      el.style.opacity = "0";
+      window.setTimeout(() => el.remove(), 220);
+    }, isError ? 4200 : 2400);
+  }
+
+  function getSelectedImage() {
+    if (!appState.data || !appState.selectedId) return null;
+    return appState.data.images.find((img) => img.id === appState.selectedId) || null;
+  }
+
+  function isLandscapeMount() {
+    const m = appState.data?.preferences?.mount_orientation || "portrait";
+    return m === "landscape" || m === "landscape-inverted";
+  }
+
+  function logicalSize() {
+    return isLandscapeMount() ? { w: 800, h: 480 } : { w: 480, h: 800 };
+  }
+
+  function buildPreviewUrl(imageId, sig, overrides = null) {
+    const params = new URLSearchParams();
+    params.set("v", sig || String(Date.now()));
+    if (overrides) {
+      Object.entries(overrides).forEach(([k, v]) => {
+        if (v !== undefined && v !== null) {
+          params.set(k, String(v));
+        }
+      });
+    }
+    return `/api/images/${encodeURIComponent(imageId)}/preview?${params.toString()}`;
+  }
+
+  async function apiJson(url, options = {}) {
+    const resp = await fetch(url, options);
+    let payload = null;
+    try {
+      payload = await resp.json();
+    } catch {
+      payload = null;
+    }
+    if (!resp.ok) {
+      const detail = payload?.detail || `Request failed (${resp.status})`;
+      throw new Error(detail);
+    }
+    return payload;
+  }
+
+  function ensureSourceImage(imageId, rotation) {
+    const key = `${imageId}:${rotation}`;
+    if (appState.sourceCache.has(key)) {
+      return Promise.resolve(appState.sourceCache.get(key));
+    }
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        appState.sourceCache.set(key, img);
+        // Keep cache bounded
+        if (appState.sourceCache.size > 20) {
+          const firstKey = appState.sourceCache.keys().next().value;
+          appState.sourceCache.delete(firstKey);
+        }
+        resolve(img);
+      };
+      img.onerror = reject;
+      img.src = `/api/images/${encodeURIComponent(imageId)}/source?rotation=${rotation}`;
+    });
+  }
+
+  // Rendering
+  function renderTopBar() {
+    const data = appState.data;
+    if (!data) return;
+    $("sd-path-badge").textContent = data.sd_root;
+    $("sd-path-badge").title = data.sd_root;
+
+    const mount = data.preferences.mount_orientation;
+    document.querySelectorAll(".mount-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mount === mount);
+    });
+
+    if (appState.syncCount === 0) {
+      const n = data.images.length;
+      setSyncStatus("synced", `Synced · ${n} ${n === 1 ? "photo" : "photos"}`);
+    }
+
+    $("heif-warning-banner").classList.toggle("hidden", Boolean(data.heif_available));
+    $("playback-order-hint").textContent = data.slideshow.shuffle
+      ? "Shuffled on device"
+      : "Alphabetical order";
+  }
+
+  function renderGallery() {
+    const data = appState.data;
+    if (!data) return;
+    const grid = $("gallery-grid");
+    const empty = $("gallery-empty");
+    const count = data.images.length;
+
+    $("gallery-count").textContent = `${count} ${count === 1 ? "Photo" : "Photos"}`;
+    grid.classList.toggle("mount-landscape", isLandscapeMount());
+
+    if (count === 0) {
+      grid.innerHTML = "";
+      grid.classList.add("hidden");
+      empty.classList.remove("hidden");
+      return;
+    }
+
+    empty.classList.add("hidden");
+    grid.classList.remove("hidden");
+
+    const existingCards = new Map();
+    grid.querySelectorAll(".photo-card").forEach((el) => existingCards.set(el.dataset.id, el));
+
+    const keepIds = new Set();
+    data.images.forEach((img) => {
+      keepIds.add(img.id);
+      let card = existingCards.get(img.id);
+      if (!card) {
+        card = document.createElement("div");
+        card.className = "photo-card";
+        card.dataset.id = img.id;
+        card.setAttribute("role", "listitem");
+        card.innerHTML = `
+          <div class="photo-thumb-wrap">
+            <img alt="" loading="lazy" draggable="false" />
+            <div class="card-hover-actions">
+              <button type="button" class="card-icon-btn btn-card-rotate" title="Rotate 90° clockwise" aria-label="Rotate 90° clockwise">
+                <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M15.5 8.5A6 6 0 1 0 14.5 14" />
+                  <polyline points="16 4.5 15.5 8.8 11.2 8.3" />
+                </svg>
+              </button>
+              <button type="button" class="card-icon-btn danger btn-card-delete" title="Delete photo" aria-label="Delete photo">
+                <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="4 6 16 6" />
+                  <path d="M6.5 6V4.5a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1V6" />
+                  <path d="M15 6l-.8 10a1.5 1.5 0 0 1-1.5 1.4H7.3A1.5 1.5 0 0 1 5.8 16L5 6" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="photo-card-body">
+            <div class="photo-card-name"></div>
+            <div class="photo-card-badges"></div>
+          </div>
+        `;
+        card.addEventListener("click", (ev) => {
+          if (ev.target.closest(".card-icon-btn")) return;
+          selectImage(img.id);
+        });
+        card.querySelector(".btn-card-rotate").addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          rotateImageBy(img.id, 90);
+        });
+        card.querySelector(".btn-card-delete").addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          deleteImage(img.id);
+        });
+      }
+
+      card.classList.toggle("selected", img.id === appState.selectedId);
+      const thumb = card.querySelector("img");
+      const targetSrc = buildPreviewUrl(img.id, img.render_signature);
+      if (thumb.dataset.sig !== img.render_signature) {
+        thumb.src = targetSrc;
+        thumb.alt = img.filename;
+        thumb.dataset.sig = img.render_signature;
+      }
+
+      card.querySelector(".photo-card-name").textContent = img.filename;
+      card.querySelector(".photo-card-name").title = img.rel_path;
+
+      const s = img.settings;
+      const modeClass = s.color_mode === "bw" ? "badge-bw" : "badge-gray4";
+      const rotBadge = s.rotation ? `<span class="badge badge-rot">${s.rotation}°</span>` : "";
+      card.querySelector(".photo-card-badges").innerHTML =
+        `<span class="badge ${modeClass}">${s.color_mode}</span>` +
+        `<span class="badge">${s.dither}</span>` +
+        rotBadge;
+
+      grid.appendChild(card);
+    });
+
+    existingCards.forEach((el, id) => {
+      if (!keepIds.has(id)) el.remove();
+    });
+  }
+
+  function formatSliderValue(id, value) {
+    const num = Number(value);
+    if (id === "zoom") return `${num.toFixed(2)}×`;
+    if (id === "cutoff") return `${num.toFixed(1)}%`;
+    return num.toFixed(2);
+  }
+
+  function syncSliderDisplay(sliderId, valId, value, fmtKey) {
+    const el = $(sliderId);
+    el.value = String(value);
+    $(valId).textContent = formatSliderValue(fmtKey, value);
+  }
+
+  function renderInspector() {
+    const img = getSelectedImage();
+    if (!img) {
+      $("inspector-empty").classList.remove("hidden");
+      $("inspector-content").classList.add("hidden");
+      return;
+    }
+
+    $("inspector-empty").classList.add("hidden");
+    $("inspector-content").classList.remove("hidden");
+
+    const s = img.settings;
+    const mount = appState.data.preferences.mount_orientation;
+
+    $("selected-filename").textContent = img.filename;
+    const kb = img.bmp_bytes ? `${Math.round(img.bmp_bytes / 1024)} KB BMP` : "BMP pending";
+    const dims = img.source_width && img.source_height ? `${img.source_width}×${img.source_height}` : "";
+    $("selected-meta").textContent = [dims, `→ ${img.output_bmp}`, kb].filter(Boolean).join(" · ");
+
+    // Hardware bezel
+    const bezel = $("x4-device-bezel");
+    bezel.dataset.mount = mount;
+    const viewport = $("preview-viewport");
+    viewport.classList.toggle("zoom-1to1", appState.is1to1);
+    viewport.classList.toggle("can-pan", s.fit === "cover");
+    $("btn-toggle-1to1").classList.toggle("active", appState.is1to1);
+
+    const previewImg = $("preview-img");
+    const targetSrc = buildPreviewUrl(img.id, img.render_signature);
+    if (previewImg.dataset.imgId !== img.id || previewImg.dataset.sig !== img.render_signature) {
+      previewImg.src = targetSrc;
+      previewImg.dataset.imgId = img.id;
+      previewImg.dataset.sig = img.render_signature;
+    }
+
+    // Preload source image silently for instant pan/zoom + Hold Original
+    ensureSourceImage(img.id, s.rotation).catch(() => {});
+
+    // Framing controls
+    document.querySelectorAll("[data-fit]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.fit === s.fit);
+    });
+    $("cover-controls").classList.toggle("hidden", s.fit !== "cover");
+    $("contain-controls").classList.toggle("hidden", s.fit !== "contain");
+    document.querySelectorAll("[data-bg]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.bg === s.background);
+    });
+    syncSliderDisplay("slider-zoom", "val-zoom", s.zoom, "zoom");
+
+    // Color & dithering
+    document.querySelectorAll("[data-color-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.colorMode === s.color_mode);
+    });
+    $("select-dither").value = s.dither;
+    syncSliderDisplay("slider-dither-strength", "val-dither-strength", s.dither_strength, "strength");
+
+    // Tone sliders
+    $("chk-auto-contrast").checked = Boolean(s.auto_contrast);
+    $("row-cutoff").classList.toggle("disabled", !s.auto_contrast);
+    $("chk-invert").checked = Boolean(s.invert);
+    syncSliderDisplay("slider-cutoff", "val-cutoff", s.auto_contrast_cutoff, "cutoff");
+    syncSliderDisplay("slider-brightness", "val-brightness", s.brightness, "brightness");
+    syncSliderDisplay("slider-contrast", "val-contrast", s.contrast, "contrast");
+    syncSliderDisplay("slider-gamma", "val-gamma", s.gamma, "gamma");
+    syncSliderDisplay("slider-sharpen", "val-sharpen", s.sharpen, "sharpen");
+  }
+
+  function renderAll() {
+    renderTopBar();
+    renderGallery();
+    renderInspector();
+  }
+
+  function applyState(newState, preferredSelectedId = null) {
+    appState.data = newState;
+    const ids = new Set(newState.images.map((i) => i.id));
+    if (preferredSelectedId && ids.has(preferredSelectedId)) {
+      appState.selectedId = preferredSelectedId;
+    } else if (!appState.selectedId || !ids.has(appState.selectedId)) {
+      appState.selectedId = newState.images.length > 0 ? newState.images[0].id : null;
+    }
+    renderAll();
+  }
+
+  function selectImage(imageId) {
+    if (appState.patchTimer) {
+      flushPendingPatch();
+    }
+    appState.selectedId = imageId;
+    $("original-peek-img").classList.add("hidden");
+    $("pan-canvas").classList.add("hidden");
+    renderGallery();
+    renderInspector();
+  }
+
+  // Interactive pan/zoom canvas preview
+  function drawPanCanvas(sourceImg, settings) {
+    const canvas = $("pan-canvas");
+    const { w: targetW, h: targetH } = logicalSize();
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext("2d");
+    const srcW = sourceImg.naturalWidth;
+    const srcH = sourceImg.naturalHeight;
+    const zoom = Math.max(1.0, Math.min(4.0, settings.zoom));
+    const effScale = Math.max(targetW / srcW, targetH / srcH) * zoom;
+    const cropW = Math.min(srcW, targetW / effScale);
+    const cropH = Math.min(srcH, targetH / effScale);
+    const slackX = Math.max(0, srcW - cropW);
+    const slackY = Math.max(0, srcH - cropH);
+    const sx = Math.max(0, Math.min(1, settings.pan_x)) * slackX;
+    const sy = Math.max(0, Math.min(1, settings.pan_y)) * slackY;
+
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, targetW, targetH);
+    ctx.drawImage(sourceImg, sx, sy, cropW, cropH, 0, 0, targetW, targetH);
+    canvas.classList.remove("hidden");
+  }
+
+  // Mutations & immediate sync
+  async function commitPatch(imageId, patch) {
+    beginSync("Syncing to /processed…");
+    try {
+      const res = await apiJson(`/api/images/${encodeURIComponent(imageId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      $("pan-canvas").classList.add("hidden");
+      applyState(res.state, appState.selectedId);
+      endSync();
+      if (appState.gridOpen && imageId === appState.selectedId) {
+        updateGridSelectionHighlight();
+      }
+    } catch (err) {
+      $("pan-canvas").classList.add("hidden");
+      endSync(err.message);
+    }
+  }
+
+  function queuePatch(patch, delayMs = 130) {
+    const img = getSelectedImage();
+    if (!img) return;
+    // Optimistically reflect local state for smooth UI feedback
+    Object.assign(img.settings, patch);
+    appState.pendingPatch = { ...appState.pendingPatch, ...patch };
+    if (appState.patchTimer) {
+      window.clearTimeout(appState.patchTimer);
+    }
+    appState.patchTimer = window.setTimeout(() => {
+      flushPendingPatch();
+    }, delayMs);
+  }
+
+  function flushPendingPatch() {
+    if (appState.patchTimer) {
+      window.clearTimeout(appState.patchTimer);
+      appState.patchTimer = null;
+    }
+    const img = getSelectedImage();
+    const patch = appState.pendingPatch;
+    appState.pendingPatch = {};
+    if (!img || Object.keys(patch).length === 0) return;
+    commitPatch(img.id, patch);
+  }
+
+  function rotateImageBy(imageId, deltaCw) {
+    const img = appState.data?.images.find((i) => i.id === imageId);
+    if (!img) return;
+    const nextRot = (img.settings.rotation + deltaCw + 360) % 360;
+    commitPatch(imageId, { rotation: nextRot });
+  }
+
+  async function deleteImage(imageId) {
+    const img = appState.data?.images.find((i) => i.id === imageId);
+    if (!img) return;
+    const ok = window.confirm(`Delete "${img.filename}" from /images and /processed?`);
+    if (!ok) return;
+    beginSync("Deleting photo…");
+    try {
+      const res = await apiJson(`/api/images/${encodeURIComponent(imageId)}`, {
+        method: "DELETE",
+      });
+      applyState(res.state);
+      showToast(`Deleted ${img.filename}`);
+      endSync();
+    } catch (err) {
+      endSync(err.message);
+    }
+  }
+
+  async function uploadFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+    const form = new FormData();
+    files.forEach((f) => form.append("files", f, f.name));
+    beginSync(`Uploading ${files.length} ${files.length === 1 ? "photo" : "photos"}…`);
+    try {
+      const res = await apiJson("/api/images", {
+        method: "POST",
+        body: form,
+      });
+      const firstNewId = res.added.length > 0 ? res.added[0].id : null;
+      applyState(res.state, firstNewId);
+      if (res.added.length > 0) {
+        showToast(`Added & synced ${res.added.length} ${res.added.length === 1 ? "photo" : "photos"}`);
+      }
+      if (res.errors.length > 0) {
+        res.errors.forEach((e) => showToast(`${e.filename}: ${e.error}`, true));
+      }
+      endSync();
+    } catch (err) {
+      endSync(err.message);
+    }
+  }
+
+  async function setMountOrientation(mount) {
+    if (!appState.data || appState.data.preferences.mount_orientation === mount) return;
+    const n = appState.data.images.length;
+    beginSync(n > 0 ? `Re-orienting ${n} BMPs in /processed…` : "Updating mount…");
+    try {
+      const res = await apiJson("/api/preferences", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mount_orientation: mount }),
+      });
+      applyState(res.state, appState.selectedId);
+      showToast(`Mount set to ${mount}`);
+      endSync();
+      if (appState.gridOpen) {
+        renderDitherGrid();
+      }
+    } catch (err) {
+      endSync(err.message);
+    }
+  }
+
+  async function resetCurrentTone() {
+    const img = getSelectedImage();
+    if (!img) return;
+    beginSync("Resetting tone sliders…");
+    try {
+      const res = await apiJson(`/api/images/${encodeURIComponent(img.id)}/reset-tone`, {
+        method: "POST",
+      });
+      applyState(res.state, img.id);
+      showToast("Tone sliders reset to defaults");
+      endSync();
+      if (appState.gridOpen) {
+        renderDitherGrid();
+      }
+    } catch (err) {
+      endSync(err.message);
+    }
+  }
+
+  // 2 × 9 Color Mode × Dithering Comparison Grid
+  function openDitherGrid() {
+    const img = getSelectedImage();
+    if (!img) return;
+    appState.gridOpen = true;
+    appState.gridPanX = 0.5;
+    appState.gridPanY = 0.5;
+    $("dither-grid-modal").classList.remove("hidden");
+    renderDitherGrid();
+  }
+
+  function closeDitherGrid() {
+    appState.gridOpen = false;
+    $("dither-grid-modal").classList.add("hidden");
+  }
+
+  function updateGridSelectionHighlight() {
+    const img = getSelectedImage();
+    if (!img) return;
+    const s = img.settings;
+    document.querySelectorAll(".dither-tile").forEach((tile) => {
+      const match = tile.dataset.colorMode === s.color_mode && tile.dataset.dither === s.dither;
+      tile.classList.toggle("selected", match);
+      const tag = tile.querySelector(".dither-tile-tag");
+      tag.textContent = match ? "Active" : "";
+    });
+  }
+
+  function applyGridZoomPosition() {
+    const body = $("grid-modal-body");
+    const is1to1 = appState.gridZoomMode === "1to1";
+    body.classList.toggle("zoom-1to1", is1to1);
+    $("btn-grid-fit").classList.toggle("active", !is1to1);
+    $("btn-grid-zoom-mode").classList.toggle("active", is1to1);
+    $("grid-pan-notice").classList.toggle("hidden", !is1to1);
+
+    const { w: imgW, h: imgH } = logicalSize();
+    document.querySelectorAll(".dither-tile-media").forEach((media) => {
+      const im = media.querySelector("img");
+      if (!im) return;
+      if (!is1to1) {
+        im.style.left = "";
+        im.style.top = "";
+        return;
+      }
+      const boxW = media.clientWidth || 180;
+      const boxH = media.clientHeight || 180;
+      const slackX = Math.max(0, imgW - boxW);
+      const slackY = Math.max(0, imgH - boxH);
+      im.style.left = `${-Math.round(appState.gridPanX * slackX)}px`;
+      im.style.top = `${-Math.round(appState.gridPanY * slackY)}px`;
+    });
+  }
+
+  function renderDitherGrid() {
+    const img = getSelectedImage();
+    if (!img) return;
+
+    const token = ++appState.gridRenderToken;
+    const s = img.settings;
+    const body = $("grid-modal-body");
+    body.classList.toggle("mount-landscape", isLandscapeMount());
+
+    $("grid-modal-title").textContent = `2 × 9 Comparison — ${img.filename}`;
+    $("grid-modal-subtitle").textContent =
+      `Current tone: brightness=${s.brightness.toFixed(2)}, contrast=${s.contrast.toFixed(2)}, gamma=${s.gamma.toFixed(2)}, sharpen=${s.sharpen.toFixed(2)}, strength=${s.dither_strength.toFixed(2)}. Click any tile to apply immediately.`;
+
+    COLOR_MODES.forEach((colorMode) => {
+      const row = $(`grid-row-${colorMode}`);
+      row.innerHTML = "";
+      DITHER_MODES.forEach((dither) => {
+        const isCurrent = s.color_mode === colorMode && s.dither === dither.id;
+        const tile = document.createElement("button");
+        tile.type = "button";
+        tile.className = isCurrent ? "dither-tile selected" : "dither-tile";
+        tile.dataset.colorMode = colorMode;
+        tile.dataset.dither = dither.id;
+        tile.id = `grid-tile-${colorMode}-${dither.id}`;
+        tile.innerHTML = `
+          <div class="dither-tile-head">
+            <span class="dither-tile-title">${dither.label}</span>
+            <span class="dither-tile-tag">${isCurrent ? "Active" : ""}</span>
+          </div>
+          <div class="dither-tile-media">
+            <img alt="${colorMode} ${dither.label}" draggable="false" />
+            <div class="dither-tile-loading">Rendering…</div>
+          </div>
+        `;
+
+        const tileImg = tile.querySelector("img");
+        const loader = tile.querySelector(".dither-tile-loading");
+        tileImg.onload = () => {
+          if (token === appState.gridRenderToken) {
+            loader.remove();
+            if (appState.gridZoomMode === "1to1") {
+              applyGridZoomPosition();
+            }
+          }
+        };
+        tileImg.onerror = () => {
+          loader.textContent = "Failed";
+        };
+        tileImg.src = buildPreviewUrl(img.id, `${img.render_signature}-${colorMode}-${dither.id}`, {
+          color_mode: colorMode,
+          dither: dither.id,
+        });
+
+        const media = tile.querySelector(".dither-tile-media");
+        let movedDuringDrag = false;
+        media.addEventListener("pointerdown", (ev) => {
+          if (appState.gridZoomMode !== "1to1") return;
+          movedDuringDrag = false;
+          media.setPointerCapture(ev.pointerId);
+          media.classList.add("panning");
+          appState.gridDrag = {
+            pointerId: ev.pointerId,
+            startX: ev.clientX,
+            startY: ev.clientY,
+            startPanX: appState.gridPanX,
+            startPanY: appState.gridPanY,
+            boxW: media.clientWidth || 180,
+            boxH: media.clientHeight || 180,
+          };
+        });
+        media.addEventListener("pointermove", (ev) => {
+          const drag = appState.gridDrag;
+          if (!drag || drag.pointerId !== ev.pointerId) return;
+          const dx = ev.clientX - drag.startX;
+          const dy = ev.clientY - drag.startY;
+          if (Math.hypot(dx, dy) > 4) movedDuringDrag = true;
+          const { w: imgW, h: imgH } = logicalSize();
+          const slackX = Math.max(1, imgW - drag.boxW);
+          const slackY = Math.max(1, imgH - drag.boxH);
+          appState.gridPanX = Math.max(0, Math.min(1, drag.startPanX - dx / slackX));
+          appState.gridPanY = Math.max(0, Math.min(1, drag.startPanY - dy / slackY));
+          applyGridZoomPosition();
+        });
+        media.addEventListener("pointerup", (ev) => {
+          if (appState.gridDrag?.pointerId === ev.pointerId) {
+            media.classList.remove("panning");
+            appState.gridDrag = null;
+          }
+        });
+
+        tile.addEventListener("click", () => {
+          if (movedDuringDrag) {
+            movedDuringDrag = false;
+            return;
+          }
+          commitPatch(img.id, { color_mode: colorMode, dither: dither.id });
+          showToast(`Applied ${colorMode} · ${dither.label}`);
+          closeDitherGrid();
+        });
+
+        row.appendChild(tile);
+      });
+    });
+
+    applyGridZoomPosition();
+  }
+
+  // Modal helpers
+  function openSlideshowModal() {
+    if (!appState.data) return;
+    const s = appState.data.slideshow;
+    $("input-interval-minutes").value = s.interval_minutes;
+    $("input-shuffle").checked = Boolean(s.shuffle);
+    $("input-auto-off").value = s.auto_off_hours;
+    $("slideshow-modal").classList.remove("hidden");
+  }
+
+  function closeSlideshowModal() {
+    $("slideshow-modal").classList.add("hidden");
+  }
+
+  function openDefaultsModal() {
+    if (!appState.data) return;
+    const d = appState.data.preferences.defaults;
+    $("def-color-mode").value = d.color_mode;
+    $("def-dither").value = d.dither;
+    $("def-fit").value = d.fit;
+    $("def-background").value = d.background;
+    $("def-auto-contrast").checked = Boolean(d.auto_contrast);
+    $("def-invert").checked = Boolean(d.invert);
+    $("def-brightness").value = d.brightness;
+    $("def-contrast").value = d.contrast;
+    $("def-gamma").value = d.gamma;
+    $("def-sharpen").value = d.sharpen;
+    $("def-cutoff").value = d.auto_contrast_cutoff;
+    $("def-dither-strength").value = d.dither_strength;
+    $("defaults-modal").classList.remove("hidden");
+  }
+
+  function closeDefaultsModal() {
+    $("defaults-modal").classList.add("hidden");
+  }
+
+  function openApplyAllModal() {
+    const img = getSelectedImage();
+    if (!img || !appState.data) return;
+    const s = img.settings;
+    $("apply-all-summary").textContent =
+      `Copies ${s.color_mode} · ${s.dither} · ${s.fit} from "${img.filename}" to all ${appState.data.images.length} photos while preserving each photo's rotation and crop.`;
+    $("apply-all-modal").classList.remove("hidden");
+  }
+
+  function closeApplyAllModal() {
+    $("apply-all-modal").classList.add("hidden");
+  }
+
+  // Event wiring
+  function wireEvents() {
+    // Mount orientation buttons
+    document.querySelectorAll(".mount-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setMountOrientation(btn.dataset.mount));
+    });
+
+    // Uploads
+    const triggerFilePicker = () => $("file-upload-input").click();
+    $("btn-add-photos").addEventListener("click", triggerFilePicker);
+    $("btn-empty-upload").addEventListener("click", triggerFilePicker);
+    $("file-upload-input").addEventListener("change", (ev) => {
+      uploadFiles(ev.target.files);
+      ev.target.value = "";
+    });
+
+    // Full-window drag & drop
+    window.addEventListener("dragenter", (ev) => {
+      if (!ev.dataTransfer?.types?.includes("Files")) return;
+      ev.preventDefault();
+      appState.dropDepth += 1;
+      $("drop-overlay").classList.remove("hidden");
+    });
+    window.addEventListener("dragover", (ev) => {
+      if (!ev.dataTransfer?.types?.includes("Files")) return;
+      ev.preventDefault();
+    });
+    window.addEventListener("dragleave", (ev) => {
+      if (!ev.dataTransfer?.types?.includes("Files")) return;
+      ev.preventDefault();
+      appState.dropDepth = Math.max(0, appState.dropDepth - 1);
+      if (appState.dropDepth === 0) {
+        $("drop-overlay").classList.add("hidden");
+      }
+    });
+    window.addEventListener("drop", (ev) => {
+      if (!ev.dataTransfer?.types?.includes("Files")) return;
+      ev.preventDefault();
+      appState.dropDepth = 0;
+      $("drop-overlay").classList.add("hidden");
+      uploadFiles(ev.dataTransfer.files);
+    });
+
+    // Bezel stage toggles
+    $("btn-toggle-1to1").addEventListener("click", () => {
+      appState.is1to1 = !appState.is1to1;
+      renderInspector();
+    });
+
+    const peekBtn = $("btn-peek-original");
+    const showOrig = async () => {
+      const img = getSelectedImage();
+      if (!img) return;
+      try {
+        const srcImg = await ensureSourceImage(img.id, img.settings.rotation);
+        const peekEl = $("original-peek-img");
+        peekEl.src = srcImg.src;
+        peekEl.classList.remove("hidden");
+      } catch {
+        // ignore peek failures
+      }
+    };
+    const hideOrig = () => $("original-peek-img").classList.add("hidden");
+    peekBtn.addEventListener("pointerdown", showOrig);
+    peekBtn.addEventListener("pointerup", hideOrig);
+    peekBtn.addEventListener("pointerleave", hideOrig);
+    peekBtn.addEventListener("pointercancel", hideOrig);
+
+    // Interactive pan & wheel zoom on preview viewport
+    const viewport = $("preview-viewport");
+    viewport.addEventListener("pointerdown", async (ev) => {
+      const img = getSelectedImage();
+      if (!img || img.settings.fit !== "cover") return;
+      ev.preventDefault();
+      viewport.setPointerCapture(ev.pointerId);
+      viewport.classList.add("panning");
+      let srcImg = null;
+      try {
+        srcImg = await ensureSourceImage(img.id, img.settings.rotation);
+      } catch {
+        srcImg = null;
+      }
+      appState.activeDrag = {
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        startPanX: img.settings.pan_x,
+        startPanY: img.settings.pan_y,
+        rectW: viewport.clientWidth || 216,
+        rectH: viewport.clientHeight || 360,
+        srcImg,
+      };
+      if (srcImg) drawPanCanvas(srcImg, img.settings);
+    });
+    viewport.addEventListener("pointermove", (ev) => {
+      const drag = appState.activeDrag;
+      const img = getSelectedImage();
+      if (!drag || !img || drag.pointerId !== ev.pointerId) return;
+      const { w: targetW, h: targetH } = logicalSize();
+      const srcW = drag.srcImg?.naturalWidth || targetW;
+      const srcH = drag.srcImg?.naturalHeight || targetH;
+      const zoom = Math.max(1.0, Math.min(4.0, img.settings.zoom));
+      const effScale = Math.max(targetW / srcW, targetH / srcH) * zoom;
+      const cropW = Math.min(srcW, targetW / effScale);
+      const cropH = Math.min(srcH, targetH / effScale);
+      const slackX = srcW - cropW;
+      const slackY = srcH - cropH;
+
+      const dxScreen = ev.clientX - drag.startX;
+      const dyScreen = ev.clientY - drag.startY;
+      const dxLogical = dxScreen * (targetW / drag.rectW);
+      const dyLogical = dyScreen * (targetH / drag.rectH);
+
+      let nextPanX = drag.startPanX;
+      let nextPanY = drag.startPanY;
+      if (slackX > 1) {
+        nextPanX = Math.max(0, Math.min(1, drag.startPanX - dxLogical / (slackX * effScale)));
+      }
+      if (slackY > 1) {
+        nextPanY = Math.max(0, Math.min(1, drag.startPanY - dyLogical / (slackY * effScale)));
+      }
+
+      img.settings.pan_x = nextPanX;
+      img.settings.pan_y = nextPanY;
+      if (drag.srcImg) drawPanCanvas(drag.srcImg, img.settings);
+    });
+    const finishPan = (ev) => {
+      const drag = appState.activeDrag;
+      const img = getSelectedImage();
+      if (!drag || drag.pointerId !== ev.pointerId) return;
+      viewport.classList.remove("panning");
+      appState.activeDrag = null;
+      if (img) {
+        commitPatch(img.id, { pan_x: img.settings.pan_x, pan_y: img.settings.pan_y });
+      }
+    };
+    viewport.addEventListener("pointerup", finishPan);
+    viewport.addEventListener("pointercancel", finishPan);
+
+    viewport.addEventListener(
+      "wheel",
+      async (ev) => {
+        const img = getSelectedImage();
+        if (!img || img.settings.fit !== "cover") return;
+        ev.preventDefault();
+        const delta = ev.deltaY < 0 ? 0.1 : -0.1;
+        const nextZoom = Math.max(1.0, Math.min(4.0, Number((img.settings.zoom + delta).toFixed(2))));
+        if (nextZoom === img.settings.zoom) return;
+        img.settings.zoom = nextZoom;
+        syncSliderDisplay("slider-zoom", "val-zoom", nextZoom, "zoom");
+        try {
+          const srcImg = await ensureSourceImage(img.id, img.settings.rotation);
+          drawPanCanvas(srcImg, img.settings);
+        } catch {
+          // ignore
+        }
+        queuePatch({ zoom: nextZoom }, 150);
+      },
+      { passive: false }
+    );
+
+    // Quick toolbar actions
+    $("btn-rot-ccw").addEventListener("click", () => {
+      const img = getSelectedImage();
+      if (img) rotateImageBy(img.id, -90);
+    });
+    $("btn-rot-cw").addEventListener("click", () => {
+      const img = getSelectedImage();
+      if (img) rotateImageBy(img.id, 90);
+    });
+    $("btn-delete-image").addEventListener("click", () => {
+      const img = getSelectedImage();
+      if (img) deleteImage(img.id);
+    });
+    $("btn-open-grid").addEventListener("click", openDitherGrid);
+    $("btn-open-grid-inline").addEventListener("click", openDitherGrid);
+
+    // Framing controls
+    document.querySelectorAll("[data-fit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const img = getSelectedImage();
+        if (!img) return;
+        commitPatch(img.id, { fit: btn.dataset.fit });
+      });
+    });
+    document.querySelectorAll("[data-bg]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const img = getSelectedImage();
+        if (!img) return;
+        commitPatch(img.id, { background: btn.dataset.bg });
+      });
+    });
+    $("btn-reset-crop").addEventListener("click", () => {
+      const img = getSelectedImage();
+      if (!img) return;
+      commitPatch(img.id, { zoom: 1.0, pan_x: 0.5, pan_y: 0.5 });
+    });
+
+    // Color & dithering controls
+    document.querySelectorAll("[data-color-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const img = getSelectedImage();
+        if (!img) return;
+        commitPatch(img.id, { color_mode: btn.dataset.colorMode });
+      });
+    });
+    $("select-dither").addEventListener("change", (ev) => {
+      const img = getSelectedImage();
+      if (!img) return;
+      commitPatch(img.id, { dither: ev.target.value });
+    });
+
+    // Checkboxes
+    $("chk-auto-contrast").addEventListener("change", (ev) => {
+      const img = getSelectedImage();
+      if (!img) return;
+      $("row-cutoff").classList.toggle("disabled", !ev.target.checked);
+      commitPatch(img.id, { auto_contrast: ev.target.checked });
+    });
+    $("chk-invert").addEventListener("change", (ev) => {
+      const img = getSelectedImage();
+      if (!img) return;
+      commitPatch(img.id, { invert: ev.target.checked });
+    });
+
+    // Sliders (live numeric readout + debounced sync + double-click reset)
+    const sliderSpecs = [
+      { id: "slider-zoom", valId: "val-zoom", key: "zoom", fmt: "zoom", previewCanvas: true },
+      { id: "slider-dither-strength", valId: "val-dither-strength", key: "dither_strength", fmt: "strength" },
+      { id: "slider-cutoff", valId: "val-cutoff", key: "auto_contrast_cutoff", fmt: "cutoff" },
+      { id: "slider-brightness", valId: "val-brightness", key: "brightness", fmt: "brightness" },
+      { id: "slider-contrast", valId: "val-contrast", key: "contrast", fmt: "contrast" },
+      { id: "slider-gamma", valId: "val-gamma", key: "gamma", fmt: "gamma" },
+      { id: "slider-sharpen", valId: "val-sharpen", key: "sharpen", fmt: "sharpen" },
+    ];
+    sliderSpecs.forEach(({ id, valId, key, fmt, previewCanvas }) => {
+      const input = $(id);
+      input.addEventListener("input", () => {
+        const val = parseFloat(input.value);
+        $(valId).textContent = formatSliderValue(fmt, val);
+        const img = getSelectedImage();
+        if (previewCanvas && img && img.settings.fit === "cover") {
+          img.settings.zoom = val;
+          ensureSourceImage(img.id, img.settings.rotation)
+            .then((srcImg) => drawPanCanvas(srcImg, img.settings))
+            .catch(() => {});
+        }
+        queuePatch({ [key]: val }, 140);
+      });
+      input.addEventListener("dblclick", () => {
+        const defVal = parseFloat(input.dataset.default);
+        if (Number.isNaN(defVal)) return;
+        syncSliderDisplay(id, valId, defVal, fmt);
+        const img = getSelectedImage();
+        if (img) commitPatch(img.id, { [key]: defVal });
+      });
+    });
+
+    $("btn-reset-tone").addEventListener("click", resetCurrentTone);
+    $("btn-grid-reset-tone").addEventListener("click", resetCurrentTone);
+
+    // 2 × 9 Grid Modal controls
+    $("btn-close-grid").addEventListener("click", closeDitherGrid);
+    $("dither-grid-modal").addEventListener("click", (ev) => {
+      if (ev.target === $("dither-grid-modal")) closeDitherGrid();
+    });
+    $("btn-grid-fit").addEventListener("click", () => {
+      appState.gridZoomMode = "fit";
+      applyGridZoomPosition();
+    });
+    $("btn-grid-zoom-mode").addEventListener("click", () => {
+      appState.gridZoomMode = "1to1";
+      applyGridZoomPosition();
+    });
+
+    // Slideshow modal
+    $("btn-slideshow-settings").addEventListener("click", openSlideshowModal);
+    $("btn-close-slideshow").addEventListener("click", closeSlideshowModal);
+    $("btn-cancel-slideshow").addEventListener("click", closeSlideshowModal);
+    $("slideshow-modal").addEventListener("click", (ev) => {
+      if (ev.target === $("slideshow-modal")) closeSlideshowModal();
+    });
+    $("slideshow-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      beginSync("Saving frame.cfg…");
+      try {
+        const res = await apiJson("/api/slideshow", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            interval_minutes: parseFloat($("input-interval-minutes").value),
+            shuffle: $("input-shuffle").checked,
+            auto_off_hours: parseFloat($("input-auto-off").value),
+          }),
+        });
+        applyState(res.state, appState.selectedId);
+        closeSlideshowModal();
+        showToast("Saved /frame.cfg");
+        endSync();
+      } catch (err) {
+        endSync(err.message);
+      }
+    });
+
+    // Defaults modal
+    $("btn-default-settings").addEventListener("click", openDefaultsModal);
+    $("btn-close-defaults").addEventListener("click", closeDefaultsModal);
+    $("btn-cancel-defaults").addEventListener("click", closeDefaultsModal);
+    $("defaults-modal").addEventListener("click", (ev) => {
+      if (ev.target === $("defaults-modal")) closeDefaultsModal();
+    });
+    $("defaults-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      beginSync("Saving defaults…");
+      try {
+        const res = await apiJson("/api/preferences", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            defaults: {
+              color_mode: $("def-color-mode").value,
+              dither: $("def-dither").value,
+              fit: $("def-fit").value,
+              background: $("def-background").value,
+              auto_contrast: $("def-auto-contrast").checked,
+              invert: $("def-invert").checked,
+              brightness: parseFloat($("def-brightness").value),
+              contrast: parseFloat($("def-contrast").value),
+              gamma: parseFloat($("def-gamma").value),
+              sharpen: parseFloat($("def-sharpen").value),
+              auto_contrast_cutoff: parseFloat($("def-cutoff").value),
+              dither_strength: parseFloat($("def-dither-strength").value),
+            },
+          }),
+        });
+        applyState(res.state, appState.selectedId);
+        closeDefaultsModal();
+        showToast("Saved new-photo defaults");
+        endSync();
+      } catch (err) {
+        endSync(err.message);
+      }
+    });
+
+    // Apply style to all modal
+    $("btn-apply-all").addEventListener("click", openApplyAllModal);
+    $("btn-close-apply-all").addEventListener("click", closeApplyAllModal);
+    $("btn-cancel-apply-all").addEventListener("click", closeApplyAllModal);
+    $("apply-all-modal").addEventListener("click", (ev) => {
+      if (ev.target === $("apply-all-modal")) closeApplyAllModal();
+    });
+    $("btn-confirm-apply-all").addEventListener("click", async () => {
+      const img = getSelectedImage();
+      if (!img) return;
+      const includeTone = $("chk-apply-include-tone").checked;
+      const saveAsDefault = $("chk-apply-save-default").checked;
+      closeApplyAllModal();
+      beginSync("Applying style to all photos…");
+      try {
+        const res = await apiJson("/api/images/apply-style-all", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            style: img.settings,
+            include_tone: includeTone,
+            save_as_default: saveAsDefault,
+          }),
+        });
+        applyState(res.state, img.id);
+        showToast(`Synced style across ${res.updated} ${res.updated === 1 ? "photo" : "photos"}`);
+        endSync();
+      } catch (err) {
+        endSync(err.message);
+      }
+    });
+
+    // Escape closes active modal
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        closeDitherGrid();
+        closeSlideshowModal();
+        closeDefaultsModal();
+        closeApplyAllModal();
+      }
+    });
+
+    // Recompute 1:1 tile positioning on resize
+    window.addEventListener("resize", () => {
+      if (appState.gridOpen && appState.gridZoomMode === "1to1") {
+        applyGridZoomPosition();
+      }
+    });
+  }
+
+  async function init() {
+    wireEvents();
+    try {
+      const state = await apiJson("/api/state");
+      applyState(state);
+    } catch (err) {
+      setSyncStatus("error", "Cannot reach studio server");
+      showToast(err.message, true);
+    }
+  }
+
+  init();
+})();

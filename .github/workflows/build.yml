@@ -31,8 +31,10 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Run sync_images.py & C++20 firmware simulation tests
-        run: python3 tests/verify_host.py
+      - name: Run studio/ & C++20 firmware simulation tests
+        run: |
+          uv run studio/app.py --help
+          uv run tests/verify_host.py
 
   firmware:
     name: Build Firmware (${{ matrix.env }})
@@ -125,10 +127,10 @@ jobs:
       - name: Stage release assets and SHA-256 checksums
         run: |
           set -euo pipefail
-          cp tools/sync_images.py dist/sync_images.py
+          zip -r dist/xteink-x4-studio.zip studio -x "*/__pycache__/*" "*.pyc"
           (
             cd dist
-            sha256sum *.bin sync_images.py > SHA256SUMS.txt
+            sha256sum *.bin xteink-x4-studio.zip > SHA256SUMS.txt
           )
           ls -lh dist/
 
@@ -161,7 +163,7 @@ jobs:
           - **`xteink-x4-photo-frame.bin`** — Original **Xteink X4** (`ESP32-C3`, pre-Jul 2026)
           - **`xteink-x4-classic-photo-frame.bin`** — **Xteink X4 Classic / V2** (`ESP32-S3`)
           - **`xteink-x4-pro-photo-frame.bin`** — **Xteink X4 Pro** (`ESP32-S3`)
-          - **`sync_images.py`** — Standalone `uv` SD-card image conversion & reconciliation script
+          - **`xteink-x4-studio.zip`** — Local web studio (unzip and run `uv run studio/app.py /path/to/sdcard`)
           - **`SHA256SUMS.txt`** — SHA-256 checksums
 
           ### Quick Flash (Original Xteink X4)

@@ -1,7 +1,7 @@
 // Xteink X4 Minimal E-Ink Photo Frame Firmware
 //
 // Cycles through pre-dithered 800x480 BMP images stored in `/processed/` on the
-// microSD card every 15 minutes (configurable via `/processed/frame.cfg`),
+// microSD card every 15 minutes (configurable via `/frame.cfg`),
 // spending >99.7% of its time in ESP32 deep sleep with Wi-Fi and BLE disabled.
 //
 // Controls:
@@ -31,7 +31,7 @@
 namespace {
 
 constexpr const char* PROCESSED_DIR = "/processed";
-constexpr const char* FRAME_CFG_PATH = "/processed/frame.cfg";
+constexpr const char* FRAME_CFG_PATH = "/frame.cfg";
 
 constexpr uint32_t DEFAULT_INTERVAL_SECONDS = 15 * 60;  // 15 minutes
 constexpr uint32_t POWER_OFF_HOLD_MS = 1400;
@@ -497,7 +497,7 @@ void setup() {
   const std::vector<std::string> images = listProcessedImages();
   if (images.empty()) {
     drawStatusNotice("No Processed Photos",
-                     "Add photos to /images and run: uv run sync_images.py");
+                     "Add photos via: uv run studio/app.py <sd_path>");
     enterFullPowerOff();
   }
 
@@ -528,7 +528,7 @@ void setup() {
 
   if (!rendered) {
     drawStatusNotice("Invalid Image Format",
-                     "Run sync_images.py to generate 800x480 BMPs in /processed.");
+                     "Re-sync /processed via: uv run studio/app.py <sd_path>");
     enterFullPowerOff();
   }
 
