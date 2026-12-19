@@ -51,19 +51,28 @@ def test_python_sync_script(tmp_root: Path) -> Path:
     assert (sd_dir / "images").is_dir()
     assert (sd_dir / "processed").is_dir()
     assert (sd_dir / "photo_frame.toml").is_file()
+    toml_text = (sd_dir / "photo_frame.toml").read_text(encoding="utf-8")
+    assert '# color_mode = "gray4"' in toml_text
+    assert '# dither = "floyd-steinberg"' in toml_text
+    assert "# auto_rotate = true" in toml_text
 
-    # 2. Populate test images (portrait JPG, landscape RGBA PNG in subfolder, AppleDouble junk)
+    # 2. Populate test images (portrait JPG, landscape RGBA PNG in subfolder, iPhone-style HEIC, AppleDouble junk)
     subprocess.run(
         [
             "uv",
             "run",
             "--with",
-            "pillow",
+            "pillow>=10.3.0",
+            "--with",
+            "pillow-heif>=0.18.0",
             "python3",
             "-c",
             f"""
 from pathlib import Path
+import pillow_heif
 from PIL import Image, ImageDraw
+
+pillow_heif.register_heif_opener()
 
 sd = Path({str(sd_dir)!r})
 imgs = sd / "images"
@@ -77,50 +86,114 @@ d = ImageDraw.Draw(im2)
 d.ellipse((180, 80, 720, 580), fill=(35, 35, 35, 210), outline=(0, 0, 0, 255), width=6)
 im2.save(imgs / "album" / "02_shape.png")
 
+im3 = Image.new("RGB", (1200, 750), (230, 230, 230))
+d3 = ImageDraw.Draw(im3)
+d3.rectangle((80, 120, 540, 630), fill=(30, 30, 30))
+d3.ellipse((680, 150, 1120, 600), fill=(135, 135, 135), outline=(0, 0, 0), width=8)
+im3.save(imgs / "03_iphone.HEIC", format="HEIF", quality=85)
+
 (imgs / "._01_portrait.jpg").write_bytes(b"\\x00\\x05\\x16\\x07appledouble")
 """,
         ],
         check=True,
     )
 
-    # 3. Default 4-gray Floyd-Steinberg conversion
+    # 3. Simulate an untouched legacy v0.1.0 photo_frame.toml (bw + atkinson + auto_rotate=false)
+    #    and verify running WITH ZERO FLAGS auto-migrates it to gray4 + floyd-steinberg + auto_rotate=true!
+    (sd_dir / "photo_frame.toml").write_text(
+        """# Xteink X4 Photo Frame Configuration
+[slideshow]
+interval_minutes = 15
+shuffle = false
+auto_off_hours = 0
+
+[conversion]
+color_mode = "bw"
+dither = "atkinson"
+orientation = "portrait"
+fit = "cover"
+auto_rotate = false
+background = "white"
+auto_contrast = true
+auto_contrast_cutoff = 1.0
+brightness = 1.0
+contrast = 1.05
+gamma = 1.0
+sharpen = 1.15
+dither_strength = 1.0
+invert = false
+""",
+        encoding="utf-8",
+    )
+
     default_out = subprocess.run(
         ["uv", "run", str(SYNC_SCRIPT), str(sd_dir)],
         check=True,
         capture_output=True,
         text=True,
     ).stdout
+    assert "Migrated untouched legacy photo_frame.toml" in default_out, default_out
     assert "[gray4, dither=floyd-steinberg," in default_out, default_out
     proc = sd_dir / "processed"
     bmps = sorted(p.name for p in proc.glob("*.bmp"))
-    assert bmps == ["01_portrait.bmp", "album__02_shape.bmp"], f"Unexpected BMPs: {bmps}"
+    expected_bmps = ["01_portrait.bmp", "03_iphone.bmp", "album__02_shape.bmp"]
+    assert bmps == expected_bmps, f"Unexpected BMPs: {bmps}"
     for name in bmps:
         assert (proc / name).stat().st_size == 192118
+    no_flag_heic_bmp = (proc / "03_iphone.bmp").read_bytes()
 
-    # 4. Incremental no-op run
+    # Verify byte-for-byte parity when passing explicit --color-mode gray4 --dither floyd-steinberg --auto-rotate
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            str(SYNC_SCRIPT),
+            str(sd_dir),
+            "--color-mode",
+            "gray4",
+            "--dither",
+            "floyd-steinberg",
+            "--auto-rotate",
+            "--force",
+        ],
+        check=True,
+    )
+    assert (proc / "03_iphone.bmp").read_bytes() == no_flag_heic_bmp
+    rotated_heic_bmp = no_flag_heic_bmp
+
+    # Verify auto_rotate=true actually rotated the 1200x750 landscape HEIC vs --no-auto-rotate
+    subprocess.run(
+        ["uv", "run", str(SYNC_SCRIPT), str(sd_dir), "--no-auto-rotate"],
+        check=True,
+    )
+    unrotated_heic_bmp = (proc / "03_iphone.bmp").read_bytes()
+    assert rotated_heic_bmp != unrotated_heic_bmp, "Expected auto_rotate=true to rotate landscape HEIC on portrait frame"
+
+    # Restore default config state & verify incremental no-op run
+    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir)], check=True)
     out = subprocess.run(
         ["uv", "run", str(SYNC_SCRIPT), str(sd_dir)],
         check=True,
         capture_output=True,
         text=True,
     ).stdout
-    assert "0 converted, 2 up-to-date, 0 removed" in out, out
+    assert "0 converted, 3 up-to-date, 0 removed" in out, out
 
-    # 5. Exercise --compare mode (both single-file and SD-root) and verify processed/ is untouched
+    # 5. Exercise --compare mode on the .HEIC file directly and verify processed/ is untouched
     single_cmp_dir = tmp_root / "single_cmp"
     subprocess.run(
         [
             "uv",
             "run",
             str(SYNC_SCRIPT),
-            str(sd_dir / "images" / "01_portrait.jpg"),
+            str(sd_dir / "images" / "03_iphone.HEIC"),
             "--compare",
             "--compare-dir",
             str(single_cmp_dir),
         ],
         check=True,
     )
-    single_sheet = single_cmp_dir / "01_portrait_compare.png"
+    single_sheet = single_cmp_dir / "03_iphone_compare.png"
     assert single_sheet.is_file() and single_sheet.stat().st_size > 100_000
 
     subprocess.run(
@@ -128,8 +201,12 @@ im2.save(imgs / "album" / "02_shape.png")
         check=True,
     )
     cmp_sheets = sorted(p.name for p in (sd_dir / "comparisons").glob("*.png"))
-    assert cmp_sheets == ["01_portrait_compare.png", "album__02_shape_compare.png"], cmp_sheets
-    assert sorted(p.name for p in proc.glob("*.bmp")) == ["01_portrait.bmp", "album__02_shape.bmp"]
+    assert cmp_sheets == [
+        "01_portrait_compare.png",
+        "03_iphone_compare.png",
+        "album__02_shape_compare.png",
+    ], cmp_sheets
+    assert sorted(p.name for p in proc.glob("*.bmp")) == expected_bmps
 
     # 6. Exercise 1-bit B&W dithering modes
     for dither in ("stucki", "atkinson", "bayer8", "none"):
@@ -153,9 +230,9 @@ im2.save(imgs / "album" / "02_shape.png")
     subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir)], check=True)
     assert not (proc / "99_temp.bmp").exists()
 
-    # Keep image 0 as 1-bit B&W and image 1 as 4-gray so the C++ firmware test exercises both paths!
+    # Keep image 0 as 1-bit B&W and images 1..2 as 4-gray so the C++ firmware test exercises both paths!
     (proc / "01_portrait.bmp").write_bytes(bw_first)
-    print("[PASS] tools/sync_images.py reconciliation, compare grid & dithering checks passed.\n")
+    print("[PASS] tools/sync_images.py HEIC, auto_rotate, reconciliation & compare grid checks passed.\n")
     return sd_dir
 
 

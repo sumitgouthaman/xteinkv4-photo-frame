@@ -4,6 +4,7 @@
 # dependencies = [
 #   "numpy>=1.26.0",
 #   "pillow>=10.3.0",
+#   "pillow-heif>=0.18.0",
 # ]
 # ///
 """Reconcile an SD card's `images/` folder into panel-ready BMPs in `processed/`.
@@ -35,6 +36,14 @@ from typing import Iterable
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+    HEIF_AVAILABLE = True
+except ImportError:
+    HEIF_AVAILABLE = False
+
 PANEL_NATIVE_WIDTH = 800
 PANEL_NATIVE_HEIGHT = 480
 
@@ -43,6 +52,8 @@ SUPPORTED_EXTENSIONS = {
     ".jpeg",
     ".png",
     ".webp",
+    ".heic",
+    ".heif",
     ".bmp",
     ".gif",
     ".tif",
@@ -73,32 +84,34 @@ DEFAULT_COMPARISONS_DIRNAME = "comparisons"
 
 # Measured 4-gray luminance levels (0..255) on Xteink X4's SSD1677 panel.
 SSD1677_GRAY4_LEVELS = (0, 89, 204, 255)
-# Canonical BMP palette values written to 4-bit indexed BMPs (indices 0..3).
-BMP_GRAY4_PALETTE = (0, 85, 170, 255)
+# BMP palette written to 4-bit indexed BMPs (matches SSD1677_GRAY4_LEVELS so desktop
+# BMP previews look identical to --compare tiles, while decoding to tones 0..3 on device).
+BMP_GRAY4_PALETTE = SSD1677_GRAY4_LEVELS
 
 DEFAULT_TOML_TEMPLATE = """\
 # Xteink X4 Photo Frame Configuration
-# Edit settings below and re-run: uv run sync_images.py <sd_card_path>
+# Uncomment and edit any setting below to override the built-in defaults,
+# then re-run: uv run sync_images.py <sd_card_path>
 
 [slideshow]
-# Minutes between automatic photo changes in deep sleep
-interval_minutes = 15
+# Minutes between automatic photo changes in deep sleep (default: 15)
+# interval_minutes = 15
 
-# Randomize playback order on device (true / false)
-shuffle = false
+# Randomize playback order on device (default: false)
+# shuffle = false
 
 # Optional battery-saver auto power-off after N hours (0 = run continuously 24/7).
 # For example, 10 = cycle every 15 mins for 10 hours, then cut battery power (0 uA)
 # overnight until you tap the side power button again.
-auto_off_hours = 0
+# auto_off_hours = 0
 
 [conversion]
-# Color mode:
+# Color mode (default: "gray4"):
 #   "gray4" = 4-tone hardware grayscale (black, dark gray, light gray, white; best for photos)
 #   "bw"    = Crisp 1-bit pure black & white (fastest refresh, classic print look)
-color_mode = "gray4"
+# color_mode = "gray4"
 
-# Dithering algorithm:
+# Dithering algorithm (default: "floyd-steinberg"):
 #   "floyd-steinberg" = Smooth photographic gradients (default; best with gray4)
 #   "stucki"          = Sharp wide-kernel diffusion (great for 1-bit portraits/skies)
 #   "jarvis"          = Soft 3-row gradients (Jarvis-Judice-Ninke)
@@ -108,37 +121,37 @@ color_mode = "gray4"
 #   "bayer8"          = Fine 8x8 halftone ordered matrix
 #   "bayer4"          = Retro 4x4 halftone / crosshatch ordered matrix
 #   "none"            = Hard tone threshold (best for line art & text)
-dither = "floyd-steinberg"
+# dither = "floyd-steinberg"
 
-# How you stand/mount the X4 reader:
+# How you stand/mount the X4 reader (default: "portrait"):
 #   "portrait"           = Upright (480x800), buttons at the bottom
 #   "landscape"          = Horizontal (800x480), buttons on the right
 #   "portrait-inverted"  = Upside-down upright (480x800), buttons at the top
 #   "landscape-inverted" = Horizontal (800x480), buttons on the left
-orientation = "portrait"
+# orientation = "portrait"
 
-# Aspect ratio handling:
+# Aspect ratio handling (default: "cover"):
 #   "cover"   = Fill the entire screen edge-to-edge (center crop)
 #   "contain" = Show entire photo without cropping (adds letterbox bars)
-fit = "cover"
+# fit = "cover"
 
-# Automatically rotate photos whose aspect ratio is opposite the frame orientation
-auto_rotate = false
+# Automatically rotate photos whose aspect ratio is opposite the frame orientation (default: true)
+# auto_rotate = true
 
-# Letterbox background color when fit = "contain" ("white" or "black")
-background = "white"
+# Letterbox background color when fit = "contain" ("white" or "black", default: "white")
+# background = "white"
 
-# Stretch histogram so shadows hit true black and highlights hit paper white
-auto_contrast = true
-auto_contrast_cutoff = 1.0
+# Stretch histogram so shadows hit true black and highlights hit paper white (default: true)
+# auto_contrast = true
+# auto_contrast_cutoff = 1.0
 
 # Fine tuning multipliers (1.0 = neutral)
-brightness = 1.0
-contrast = 1.05
-gamma = 1.0
-sharpen = 1.15
-dither_strength = 1.0
-invert = false
+# brightness = 1.0
+# contrast = 1.05
+# gamma = 1.0
+# sharpen = 1.15
+# dither_strength = 1.0
+# invert = false
 """
 
 
@@ -148,7 +161,7 @@ class ConversionSettings:
     dither: str = "floyd-steinberg"
     orientation: str = "portrait"
     fit: str = "cover"
-    auto_rotate: bool = False
+    auto_rotate: bool = True
     background: str = "white"
     auto_contrast: bool = True
     auto_contrast_cutoff: float = 1.0
@@ -653,13 +666,57 @@ def resolve_sd_root(explicit_root: str | None) -> Path:
     return cwd
 
 
+_LEGACY_SLIDESHOW_DEFAULTS = {
+    "interval_minutes": 15,
+    "shuffle": False,
+    "auto_off_hours": 0,
+}
+_LEGACY_V010_CONVERSION_DEFAULTS = {
+    "color_mode": "bw",
+    "dither": "atkinson",
+    "orientation": "portrait",
+    "fit": "cover",
+    "auto_rotate": False,
+    "background": "white",
+    "auto_contrast": True,
+    "auto_contrast_cutoff": 1.0,
+    "brightness": 1.0,
+    "contrast": 1.05,
+    "gamma": 1.0,
+    "sharpen": 1.15,
+    "dither_strength": 1.0,
+    "invert": False,
+}
+_LEGACY_V020_CONVERSION_DEFAULTS = {
+    **_LEGACY_V010_CONVERSION_DEFAULTS,
+    "color_mode": "gray4",
+    "dither": "floyd-steinberg",
+}
+
+
 def load_toml_config(
     config_path: Path,
+    *,
+    dry_run: bool = False,
 ) -> tuple[ConversionSettings, SlideshowSettings]:
     if not config_path.exists():
         return ConversionSettings(), SlideshowSettings()
-    with open(config_path, "rb") as f:
-        raw = tomllib.load(f)
+    raw_text = config_path.read_text(encoding="utf-8")
+    raw = tomllib.loads(raw_text)
+
+    if raw_text.lstrip().startswith("# Xteink X4 Photo Frame Configuration") and raw in (
+        {"slideshow": _LEGACY_SLIDESHOW_DEFAULTS, "conversion": _LEGACY_V010_CONVERSION_DEFAULTS},
+        {"slideshow": _LEGACY_SLIDESHOW_DEFAULTS, "conversion": _LEGACY_V020_CONVERSION_DEFAULTS},
+    ):
+        if not dry_run:
+            tmp = config_path.with_suffix(".toml.tmp")
+            tmp.write_text(DEFAULT_TOML_TEMPLATE, encoding="utf-8")
+            os.replace(tmp, config_path)
+        print(
+            "Migrated untouched legacy photo_frame.toml to latest defaults "
+            f"(gray4, floyd-steinberg, auto_rotate=true): {config_path}"
+        )
+        return ConversionSettings(), SlideshowSettings()
 
     conv_raw = raw.get("conversion", {})
     slide_raw = raw.get("slideshow", {})
@@ -674,10 +731,17 @@ def load_toml_config(
         if field_name in slide_raw:
             slide_kwargs[field_name] = slide_raw[field_name]
 
+    if conv_kwargs or slide_kwargs:
+        merged = {**slide_kwargs, **conv_kwargs}
+        summary = ", ".join(f"{k}={v!r}" for k, v in merged.items())
+        print(f"Loaded config overrides from {config_path}: {summary}")
+
     return ConversionSettings(**conv_kwargs), SlideshowSettings(**slide_kwargs)
 
 
 def convert_single_image(src_path: Path, dst_path: Path, settings: ConversionSettings) -> None:
+    if not HEIF_AVAILABLE and src_path.suffix.lower() in (".heic", ".heif"):
+        raise RuntimeError("Run via 'uv run sync_images.py' (or install pillow-heif) to process HEIC/HEIF photos.")
     with Image.open(src_path) as im:
         gray = prepare_grayscale_canvas(im, settings)
     # Note: logical orientation framing happens first, then dithering runs in logical
@@ -820,7 +884,8 @@ def reconcile(
     elapsed = time.perf_counter() - t_start
     print(
         f"\nSync complete in {elapsed:.2f}s "
-        f"[{settings.color_mode}, dither={settings.dither}, orientation={settings.orientation}, fit={settings.fit}]: "
+        f"[{settings.color_mode}, dither={settings.dither}, orientation={settings.orientation}, "
+        f"fit={settings.fit}, auto_rotate={'on' if settings.auto_rotate else 'off'}]: "
         f"{converted_count} converted, {skipped_count} up-to-date, {removed_count} removed"
         + (f", {failed_count} failed" if failed_count else "")
         + f" ({len(planned)} total in images/)."
@@ -933,6 +998,8 @@ def generate_comparison_sheet(
     base_settings: ConversionSettings,
 ) -> tuple[int, int]:
     """Render a 1:1 native-resolution comparison grid PNG covering framing, tone, color, and dither options."""
+    if not HEIF_AVAILABLE and src_path.suffix.lower() in (".heic", ".heif"):
+        raise RuntimeError("Run via 'uv run sync_images.py' (or install pillow-heif) to process HEIC/HEIF photos.")
     with Image.open(src_path) as raw_im:
         orig_w, orig_h = raw_im.size
         src_im = raw_im.copy()
@@ -945,13 +1012,24 @@ def generate_comparison_sheet(
     num_cols = len(DITHER_MODES)  # 9 dither modes
     num_tone_rows = len(tone_profiles)  # 6 tone presets per color mode
 
+    alt_rot_title = (
+        "Ref 5 · Unrotated (No Auto-Rotate)"
+        if base_settings.auto_rotate
+        else "Ref 5 · Auto-Rotate + Cover"
+    )
+    alt_rot_cli = (
+        "--no-auto-rotate --fit cover"
+        if base_settings.auto_rotate
+        else "--auto-rotate --fit cover"
+    )
+
     # Reference framing & preprocessing strip (6 continuous-tone reference previews)
     ref_specs: list[tuple[str, str, ConversionSettings]] = [
         ("Ref 1 · Cover (Auto-Contrast)", "--fit cover --auto-contrast", replace(base_settings, fit="cover", auto_contrast=True)),
         ("Ref 2 · Cover (Raw Histogram)", "--fit cover --no-auto-contrast", replace(base_settings, fit="cover", auto_contrast=False, contrast=1.0, sharpen=1.0)),
         ("Ref 3 · Contain (White Bars)", "--fit contain --background white", replace(base_settings, fit="contain", background="white")),
         ("Ref 4 · Contain (Black Bars)", "--fit contain --background black", replace(base_settings, fit="contain", background="black")),
-        ("Ref 5 · Auto-Rotate + Cover", "--auto-rotate --fit cover", replace(base_settings, auto_rotate=True, fit="cover")),
+        (alt_rot_title, alt_rot_cli, replace(base_settings, auto_rotate=not base_settings.auto_rotate, fit="cover")),
         ("Ref 6 · Inverted Negative", "--invert", replace(base_settings, invert=True)),
     ]
     ref_arrays = [
@@ -1430,7 +1508,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     sd_root = Path(args.sd_root).expanduser().resolve().parent if target_is_file else resolve_sd_root(args.sd_root)
     config_path = args.config.expanduser().resolve() if args.config else (sd_root / DEFAULT_TOML_FILENAME)
 
-    conv, slide = load_toml_config(config_path)
+    conv, slide = load_toml_config(config_path, dry_run=args.dry_run)
     conv, slide = apply_overrides(conv, slide, args)
 
     if args.compare:
