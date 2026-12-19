@@ -21,6 +21,8 @@ __pycache__/
 /images/
 /processed/
 /photo_frame.toml
+/frame.cfg
+/studio_preferences.yaml
 
 # Editors & OS metadata
 .DS_Store

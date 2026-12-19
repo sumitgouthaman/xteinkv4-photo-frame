@@ -1,9 +1,23 @@
 #!/usr/bin/env python3
-"""Host test suite for Xteink X4 Photo Frame (`tools/sync_images.py` + `src/main.cpp`).
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "fastapi>=0.115.0",
+#   "pillow>=10.3.0",
+#   "pillow-heif>=0.18.0",
+#   "python-multipart>=0.0.12",
+#   "pyyaml>=6.0.1",
+#   "uvicorn>=0.32.0",
+# ]
+# ///
+"""Host test suite for Xteink X4 Photo Frame (`studio/` + `src/main.cpp`).
 
 Runs without physical ESP32 hardware or PlatformIO by:
-  1. Testing `uv run tools/sync_images.py` end-to-end across dithering modes,
-     1-bit B&W + 4-tone grayscale BMP generation, incremental skips, and pruning.
+  1. Testing `studio/` (`imaging.py`, `state.py`, `app.py`) end-to-end across cold
+     bootstrap, legacy `/processed/frame.cfg` migration, auto-import, upload
+     deduplication, per-image rotation/zoom/pan/contain/tone/reset-tone, all 18
+     `2 x 9` color/dither preview tiles, mount orientation re-sync, slideshow
+     `/frame.cfg` persistence, bulk style apply, and deletion.
   2. Compiling `src/main.cpp` verbatim with `g++ -std=gnu++2a -Wall -Wextra -Werror`
      against `Free-Ink/freeink-sdk` and desktop ESP-IDF/POSIX stubs, then running
      the compiled firmware binary directly against the generated SD card directory.
@@ -11,14 +25,19 @@ Runs without physical ESP32 hardware or PlatformIO by:
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SYNC_SCRIPT = REPO_ROOT / "tools" / "sync_images.py"
+STUDIO_DIR = REPO_ROOT / "studio"
 FIRMWARE_MAIN = REPO_ROOT / "src" / "main.cpp"
 
 
@@ -41,198 +60,286 @@ def ensure_freeink_sdk() -> Path:
     return sdk_dir
 
 
-def test_python_sync_script(tmp_root: Path) -> Path:
-    print("=== [1/2] Testing tools/sync_images.py via uv ===")
-    sd_dir = tmp_root / "test_sd"
-    sd_dir.mkdir(parents=True, exist_ok=True)
+def _http_json(base_url: str, method: str, path: str, body: dict | None = None) -> dict:
+    import json
+
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        assert resp.status == 200, f"{method} {path} returned {resp.status}"
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _http_bytes(base_url: str, path: str) -> bytes:
+    with urllib.request.urlopen(f"{base_url}{path}", timeout=30) as resp:
+        assert resp.status == 200, f"GET {path} returned {resp.status}"
+        return resp.read()
+
+
+def _http_upload(base_url: str, path: str, files: list[tuple[str, bytes]]) -> dict:
+    import json
+
+    boundary = "----x4studioboundary7d9e"
+    parts: list[bytes] = []
+    for fname, content in files:
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="files"; filename="{fname}"\r\n'
+                f"Content-Type: application/octet-stream\r\n\r\n"
+            ).encode("utf-8")
+            + content
+            + b"\r\n"
+        )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    payload = b"".join(parts)
+    req = urllib.request.Request(
+        f"{base_url}{path}",
+        data=payload,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        assert resp.status == 200, f"POST {path} returned {resp.status}"
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _run_studio_tests_in_process(sd_dir: Path) -> None:
+    if str(STUDIO_DIR) not in sys.path:
+        sys.path.insert(0, str(STUDIO_DIR))
+
+    import socket
+    import uvicorn
+    from PIL import Image, ImageDraw
+    import app as studio_app
+    import imaging
+    import state as studio_state
 
     # 1. Cold bootstrap on empty SD root
-    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir)], check=True)
+    mgr = studio_state.StudioManager(sd_dir)
+    mgr.reconcile()
     assert (sd_dir / "images").is_dir()
     assert (sd_dir / "processed").is_dir()
-    assert (sd_dir / "photo_frame.toml").is_file()
-    toml_text = (sd_dir / "photo_frame.toml").read_text(encoding="utf-8")
-    assert '# color_mode = "gray4"' in toml_text
-    assert '# dither = "floyd-steinberg"' in toml_text
-    assert "# auto_rotate = true" in toml_text
+    assert (sd_dir / "frame.cfg").is_file()
+    assert (sd_dir / "studio_preferences.yaml").is_file()
+    assert (sd_dir / "processed" / "per_image_settings.yaml").is_file()
+    mgr.shutdown()
 
-    # 2. Populate test images (portrait JPG, landscape RGBA PNG in subfolder, iPhone-style HEIC, AppleDouble junk)
-    subprocess.run(
-        [
-            "uv",
-            "run",
-            "--with",
-            "pillow>=10.3.0",
-            "--with",
-            "pillow-heif>=0.18.0",
-            "python3",
-            "-c",
-            f"""
-from pathlib import Path
-import pillow_heif
-from PIL import Image, ImageDraw
-
-pillow_heif.register_heif_opener()
-
-sd = Path({str(sd_dir)!r})
-imgs = sd / "images"
-(imgs / "album").mkdir(parents=True, exist_ok=True)
-
-px = bytes(((x * 255 // 599 + y * 255 // 999) // 2) for y in range(1000) for x in range(600))
-Image.frombytes("L", (600, 1000), px).convert("RGB").save(imgs / "01_portrait.jpg", quality=90)
-
-im2 = Image.new("RGBA", (1000, 650), (245, 245, 245, 255))
-d = ImageDraw.Draw(im2)
-d.ellipse((180, 80, 720, 580), fill=(35, 35, 35, 210), outline=(0, 0, 0, 255), width=6)
-im2.save(imgs / "album" / "02_shape.png")
-
-im3 = Image.new("RGB", (1200, 750), (230, 230, 230))
-d3 = ImageDraw.Draw(im3)
-d3.rectangle((80, 120, 540, 630), fill=(30, 30, 30))
-d3.ellipse((680, 150, 1120, 600), fill=(135, 135, 135), outline=(0, 0, 0), width=8)
-im3.save(imgs / "03_iphone.HEIC", format="HEIF", quality=85)
-
-(imgs / "._01_portrait.jpg").write_bytes(b"\\x00\\x05\\x16\\x07appledouble")
-""",
-        ],
-        check=True,
-    )
-
-    # 3. Simulate an untouched legacy v0.1.0 photo_frame.toml (bw + atkinson + auto_rotate=false)
-    #    and verify running WITH ZERO FLAGS auto-migrates it to gray4 + floyd-steinberg + auto_rotate=true!
-    (sd_dir / "photo_frame.toml").write_text(
-        """# Xteink X4 Photo Frame Configuration
-[slideshow]
-interval_minutes = 15
-shuffle = false
-auto_off_hours = 0
-
-[conversion]
-color_mode = "bw"
-dither = "atkinson"
-orientation = "portrait"
-fit = "cover"
-auto_rotate = false
-background = "white"
-auto_contrast = true
-auto_contrast_cutoff = 1.0
-brightness = 1.0
-contrast = 1.05
-gamma = 1.0
-sharpen = 1.15
-dither_strength = 1.0
-invert = false
-""",
+    # 2. Seed legacy /processed/frame.cfg & .manifest.json + pre-existing images/
+    (sd_dir / "frame.cfg").unlink()
+    (sd_dir / "processed" / "frame.cfg").write_text(
+        "interval_seconds=1200\nshuffle=1\nauto_off_seconds=7200\n",
         encoding="utf-8",
     )
+    (sd_dir / "processed" / ".manifest.json").write_text("{}", encoding="utf-8")
 
-    default_out = subprocess.run(
-        ["uv", "run", str(SYNC_SCRIPT), str(sd_dir)],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    assert "Migrated untouched legacy photo_frame.toml" in default_out, default_out
-    assert "[gray4, dither=floyd-steinberg," in default_out, default_out
-    proc = sd_dir / "processed"
-    bmps = sorted(p.name for p in proc.glob("*.bmp"))
-    expected_bmps = ["01_portrait.bmp", "03_iphone.bmp", "album__02_shape.bmp"]
-    assert bmps == expected_bmps, f"Unexpected BMPs: {bmps}"
-    for name in bmps:
-        assert (proc / name).stat().st_size == 192118
-    no_flag_heic_bmp = (proc / "03_iphone.bmp").read_bytes()
+    imgs = sd_dir / "images"
+    (imgs / "album").mkdir(parents=True, exist_ok=True)
+    px = bytes(((x * 255 // 599 + y * 255 // 999) // 2) for y in range(1000) for x in range(600))
+    Image.frombytes("L", (600, 1000), px).convert("RGB").save(imgs / "01_portrait.jpg", quality=90)
 
-    # Verify byte-for-byte parity when passing explicit --color-mode gray4 --dither floyd-steinberg --auto-rotate
-    subprocess.run(
-        [
-            "uv",
-            "run",
-            str(SYNC_SCRIPT),
-            str(sd_dir),
-            "--color-mode",
-            "gray4",
-            "--dither",
-            "floyd-steinberg",
-            "--auto-rotate",
-            "--force",
-        ],
-        check=True,
-    )
-    assert (proc / "03_iphone.bmp").read_bytes() == no_flag_heic_bmp
-    rotated_heic_bmp = no_flag_heic_bmp
+    im2 = Image.new("RGBA", (1000, 650), (245, 245, 245, 255))
+    d = ImageDraw.Draw(im2)
+    d.ellipse((180, 80, 720, 580), fill=(35, 35, 35, 210), outline=(0, 0, 0, 255), width=6)
+    im2.save(imgs / "album" / "02_shape.png")
 
-    # Verify auto_rotate=true actually rotated the 1200x750 landscape HEIC vs --no-auto-rotate
-    subprocess.run(
-        ["uv", "run", str(SYNC_SCRIPT), str(sd_dir), "--no-auto-rotate"],
-        check=True,
-    )
-    unrotated_heic_bmp = (proc / "03_iphone.bmp").read_bytes()
-    assert rotated_heic_bmp != unrotated_heic_bmp, "Expected auto_rotate=true to rotate landscape HEIC on portrait frame"
+    (imgs / "._01_portrait.jpg").write_bytes(b"\x00\x05\x16\x07appledouble")
 
-    # Restore default config state & verify incremental no-op run
-    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir)], check=True)
-    out = subprocess.run(
-        ["uv", "run", str(SYNC_SCRIPT), str(sd_dir)],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    assert "0 converted, 3 up-to-date, 0 removed" in out, out
+    if imaging.HEIF_AVAILABLE:
+        im3 = Image.new("RGB", (1200, 750), (230, 230, 230))
+        d3 = ImageDraw.Draw(im3)
+        d3.rectangle((80, 120, 540, 630), fill=(30, 30, 30))
+        d3.ellipse((680, 150, 1120, 600), fill=(135, 135, 135), outline=(0, 0, 0), width=8)
+        im3.save(imgs / "03_iphone.HEIC", format="HEIF", quality=85)
 
-    # 5. Exercise --compare mode on the .HEIC file directly and verify processed/ is untouched
-    single_cmp_dir = tmp_root / "single_cmp"
-    subprocess.run(
-        [
-            "uv",
-            "run",
-            str(SYNC_SCRIPT),
-            str(sd_dir / "images" / "03_iphone.HEIC"),
-            "--compare",
-            "--compare-dir",
-            str(single_cmp_dir),
-        ],
-        check=True,
-    )
-    single_sheet = single_cmp_dir / "03_iphone_compare.png"
-    assert single_sheet.is_file() and single_sheet.stat().st_size > 100_000
+    # 3. Boot real uvicorn loopback server against sd_dir
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    base_url = f"http://127.0.0.1:{port}"
 
-    subprocess.run(
-        ["uv", "run", str(SYNC_SCRIPT), str(sd_dir), "--compare", "--orientation", "landscape"],
-        check=True,
-    )
-    cmp_sheets = sorted(p.name for p in (sd_dir / "comparisons").glob("*.png"))
-    assert cmp_sheets == [
-        "01_portrait_compare.png",
-        "03_iphone_compare.png",
-        "album__02_shape_compare.png",
-    ], cmp_sheets
-    assert sorted(p.name for p in proc.glob("*.bmp")) == expected_bmps
+    fastapi_app = studio_app.create_app(sd_dir)
+    config = uvicorn.Config(fastapi_app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
 
-    # 6. Exercise 1-bit B&W dithering modes
-    for dither in ("stucki", "atkinson", "bayer8", "none"):
-        subprocess.run(
-            ["uv", "run", str(SYNC_SCRIPT), str(sd_dir), "--color-mode", "bw", "--dither", dither],
-            check=True,
+    try:
+        # Wait for startup
+        import time
+
+        deadline = time.time() + 10.0
+        st = None
+        while time.time() < deadline:
+            try:
+                st = _http_json(base_url, "GET", "/api/state")
+                break
+            except Exception:
+                time.sleep(0.05)
+        assert st is not None, "Studio server failed to start"
+
+        # Verify legacy migration
+        assert (sd_dir / "frame.cfg").is_file()
+        assert not (sd_dir / "processed" / "frame.cfg").exists()
+        assert not (sd_dir / "processed" / ".manifest.json").exists()
+        assert st["slideshow"]["interval_minutes"] == 20.0
+        assert st["slideshow"]["shuffle"] is True
+        assert st["slideshow"]["auto_off_hours"] == 2.0
+
+        # Verify auto-imported images & BMPs
+        proc = sd_dir / "processed"
+        expected_bmps = ["01_portrait.bmp", "album__02_shape.bmp"]
+        if imaging.HEIF_AVAILABLE:
+            expected_bmps.insert(1, "03_iphone.bmp")
+        actual_bmps = sorted(p.name for p in proc.glob("*.bmp"))
+        assert actual_bmps == expected_bmps, f"Unexpected BMPs: {actual_bmps}"
+        for name in actual_bmps:
+            assert (proc / name).stat().st_size == 192118
+
+        # Verify index HTML served
+        index_html = _http_bytes(base_url, "/").decode("utf-8")
+        assert "Xteink X4 Studio" in index_html
+
+        # 4. Upload a new image + duplicate filename deduplication
+        buf = io.BytesIO()
+        up_im = Image.new("RGB", (900, 600), (220, 220, 220))
+        du = ImageDraw.Draw(up_im)
+        du.rectangle((100, 100, 450, 500), fill=(25, 25, 25))
+        up_im.save(buf, format="PNG")
+        up_bytes = buf.getvalue()
+
+        res_up1 = _http_upload(base_url, "/api/images", [("99_upload.png", up_bytes)])
+        assert len(res_up1["added"]) == 1 and not res_up1["errors"]
+        up_id1 = res_up1["added"][0]["id"]
+        assert (proc / "99_upload.bmp").is_file()
+
+        res_up2 = _http_upload(base_url, "/api/images", [("99_upload.png", up_bytes)])
+        assert len(res_up2["added"]) == 1 and not res_up2["errors"]
+        up_id2 = res_up2["added"][0]["id"]
+        assert res_up2["added"][0]["filename"] == "99_upload_2.png"
+        assert (proc / "99_upload_2.bmp").is_file()
+
+        # 5. Per-image rotation, cover zoom/pan, contain black bars, tone sliders & reset-tone
+        p_bmp_before = (proc / "99_upload.bmp").read_bytes()
+        _http_json(base_url, "PATCH", f"/api/images/{up_id1}", {"rotation": 90})
+        assert (proc / "99_upload.bmp").read_bytes() != p_bmp_before
+
+        _http_json(
+            base_url,
+            "PATCH",
+            f"/api/images/{up_id1}",
+            {"fit": "cover", "zoom": 1.6, "pan_x": 0.2, "pan_y": 0.8},
         )
-    assert (proc / "01_portrait.bmp").stat().st_size == 48062
-    bw_first = (proc / "01_portrait.bmp").read_bytes()
+        zoomed_bmp = (proc / "99_upload.bmp").read_bytes()
+        _http_json(
+            base_url,
+            "PATCH",
+            f"/api/images/{up_id1}",
+            {"fit": "contain", "background": "black"},
+        )
+        contain_bmp = (proc / "99_upload.bmp").read_bytes()
+        assert zoomed_bmp != contain_bmp
 
-    # Restore default gray4 + floyd-steinberg
-    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir)], check=True)
-    assert (proc / "album__02_shape.bmp").stat().st_size == 192118
+        _http_json(
+            base_url,
+            "PATCH",
+            f"/api/images/{up_id1}",
+            {"brightness": 1.25, "contrast": 1.3, "gamma": 1.15, "sharpen": 1.4},
+        )
+        rst = _http_json(base_url, "POST", f"/api/images/{up_id1}/reset-tone")
+        assert rst["image"]["settings"]["brightness"] == 1.0
+        assert rst["image"]["settings"]["contrast"] == 1.05
+        assert rst["image"]["settings"]["gamma"] == 1.0
+        assert rst["image"]["settings"]["sharpen"] == 1.15
 
-    # 7. Test stale file pruning when a source image is deleted, then keep mixed 1-bit + 4-gray
-    extra_img = sd_dir / "images" / "99_temp.png"
-    shutil.copy2(sd_dir / "images" / "album" / "02_shape.png", extra_img)
-    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir)], check=True)
-    assert (proc / "99_temp.bmp").is_file()
-    extra_img.unlink()
-    subprocess.run(["uv", "run", str(SYNC_SCRIPT), str(sd_dir)], check=True)
-    assert not (proc / "99_temp.bmp").exists()
+        # 6. Verify all 2 x 9 = 18 preview tiles in portrait mode (upright 480x800)
+        for color_mode in imaging.COLOR_MODES:
+            for dither in imaging.DITHER_MODES:
+                qs = urllib.parse.urlencode({"color_mode": color_mode, "dither": dither})
+                png = _http_bytes(base_url, f"/api/images/{up_id1}/preview?{qs}")
+                with Image.open(io.BytesIO(png)) as pim:
+                    assert pim.size == (480, 800), f"Expected 480x800, got {pim.size}"
 
-    # Keep image 0 as 1-bit B&W and images 1..2 as 4-gray so the C++ firmware test exercises both paths!
-    (proc / "01_portrait.bmp").write_bytes(bw_first)
-    print("[PASS] tools/sync_images.py HEIC, auto_rotate, reconciliation & compare grid checks passed.\n")
+        # 7. Verify source preview endpoint returns upright continuous-tone JPEG
+        src_jpg = _http_bytes(base_url, f"/api/images/{up_id1}/source?rotation=90")
+        with Image.open(io.BytesIO(src_jpg)) as sim:
+            assert sim.size == (600, 900), f"Expected rotated 600x900, got {sim.size}"
+
+        # 8. Mount orientation switch re-syncs all BMPs & rotates portrait vs portrait-inverted differently
+        portrait_bmp = (proc / "01_portrait.bmp").read_bytes()
+        _http_json(base_url, "PATCH", "/api/preferences", {"mount_orientation": "portrait-inverted"})
+        portrait_inv_bmp = (proc / "01_portrait.bmp").read_bytes()
+        assert portrait_bmp != portrait_inv_bmp, "Expected portrait vs portrait-inverted BMPs to differ"
+
+        _http_json(base_url, "PATCH", "/api/preferences", {"mount_orientation": "landscape"})
+        land_png = _http_bytes(base_url, f"/api/images/{up_id1}/preview")
+        with Image.open(io.BytesIO(land_png)) as pim:
+            assert pim.size == (800, 480), f"Expected 800x480 in landscape, got {pim.size}"
+
+        # Restore portrait mount
+        _http_json(base_url, "PATCH", "/api/preferences", {"mount_orientation": "portrait"})
+
+        # 9. Apply style to all (1-bit B&W -> 48,062 bytes), then verify deletion
+        _http_json(
+            base_url,
+            "POST",
+            "/api/images/apply-style-all",
+            {
+                "style": {"color_mode": "bw", "dither": "atkinson"},
+                "include_tone": False,
+                "save_as_default": True,
+            },
+        )
+        assert (proc / "01_portrait.bmp").stat().st_size == 48062
+        bw_first = (proc / "01_portrait.bmp").read_bytes()
+
+        # Switch all back to gray4 + floyd-steinberg
+        _http_json(
+            base_url,
+            "POST",
+            "/api/images/apply-style-all",
+            {
+                "style": {"color_mode": "gray4", "dither": "floyd-steinberg"},
+                "include_tone": False,
+                "save_as_default": True,
+            },
+        )
+        assert (proc / "album__02_shape.bmp").stat().st_size == 192118
+
+        # Delete both uploaded images & verify cleanup across images/, processed/*.bmp, and YAML
+        _http_json(base_url, "DELETE", f"/api/images/{up_id1}")
+        del_res = _http_json(base_url, "DELETE", f"/api/images/{up_id2}")
+        assert not (imgs / "99_upload.png").exists()
+        assert not (proc / "99_upload.bmp").exists()
+        assert not (imgs / "99_upload_2.png").exists()
+        assert not (proc / "99_upload_2.bmp").exists()
+        assert len(del_res["state"]["images"]) == len(expected_bmps)
+
+        # Reset slideshow /frame.cfg to default 15m continuous for C++ firmware test
+        _http_json(
+            base_url,
+            "PATCH",
+            "/api/slideshow",
+            {"interval_minutes": 15, "shuffle": False, "auto_off_hours": 0},
+        )
+        cfg_text = (sd_dir / "frame.cfg").read_text(encoding="utf-8")
+        assert cfg_text == "interval_seconds=900\nshuffle=0\nauto_off_seconds=0\n", cfg_text
+
+        # Keep image 0 as 1-bit B&W and remaining as 4-gray so C++ firmware test exercises both paths!
+        (proc / "01_portrait.bmp").write_bytes(bw_first)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        fastapi_app.state.manager.shutdown()
+
+
+def test_python_studio(tmp_root: Path) -> Path:
+    print("=== [1/3] Testing studio/ image engine, state manager, and web API ===")
+    sd_dir = tmp_root / "test_sd"
+    sd_dir.mkdir(parents=True, exist_ok=True)
+    _run_studio_tests_in_process(sd_dir)
+    print("[PASS] studio/ bootstrap, migration, pan/zoom, 2x9 previews, mount sync & API checks passed.\n")
     return sd_dir
 
 
@@ -580,8 +687,8 @@ int main(int argc, char** argv) {
   assert(g_mockPinLevel[13] == HIGH);
   printf("[PASS] Power-button tap -> immediate skip & timer reset.\\n");
 
-  // 4) Auto-off window hit: write auto_off_seconds=900 and trigger timer wakeup -> GPIO13 drops LOW (0 uA)!
-  FILE* cfg = fopen((g_sdRootDir + "/processed/frame.cfg").c_str(), "wb");
+  // 4) Auto-off window hit: write auto_off_seconds=900 to /frame.cfg and trigger timer wakeup -> GPIO13 drops LOW (0 uA)!
+  FILE* cfg = fopen((g_sdRootDir + "/frame.cfg").c_str(), "wb");
   assert(cfg != nullptr);
   fputs("interval_seconds=900\\nshuffle=0\\nauto_off_seconds=900\\n", cfg);
   fclose(cfg);
@@ -736,7 +843,7 @@ def main() -> int:
     sdk_dir = ensure_freeink_sdk()
     with tempfile.TemporaryDirectory(prefix="x4-photo-frame-test-") as tmp:
         tmp_path = Path(tmp)
-        sd_dir = test_python_sync_script(tmp_path)
+        sd_dir = test_python_studio(tmp_path)
         test_cpp_firmware_host(tmp_path, sdk_dir, sd_dir)
     test_release_version_resolver()
     print("\nAll verification checks passed!")

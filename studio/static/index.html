@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Xteink X4 Studio — E-Ink Photo Frame Manager</title>
+  <meta name="description" content="Local web studio for organizing, cropping, dithering, and instantly syncing photos to an Xteink X4 e-ink photo frame SD card." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='2' y='2' width='20' height='20' rx='5' fill='%23202328'/%3E%3Crect x='7' y='4.5' width='10' height='15' rx='1.8' fill='none' stroke='%23f6f4ef' stroke-width='1.8'/%3E%3Ccircle cx='12' cy='17.2' r='0.9' fill='%23f6f4ef'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar" id="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="5" y="2.5" width="14" height="19" rx="2.5" />
+            <rect x="7.5" y="5" width="9" height="12.5" rx="0.8" />
+            <circle cx="12" cy="19.4" r="0.8" fill="currentColor" stroke="none" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>Xteink X4 Studio</h1>
+          <span class="sd-path" id="sd-path-badge" title="Target SD card directory">Loading...</span>
+        </div>
+      </div>
+
+      <div class="mount-control" role="group" aria-label="Reader mount orientation" id="mount-orientation-group">
+        <span class="mount-label">Mount</span>
+        <button type="button" class="mount-btn" id="mount-portrait" data-mount="portrait" title="Portrait — buttons at bottom (480×800)">
+          <svg viewBox="0 0 20 24" width="13" height="16" aria-hidden="true">
+            <rect x="2" y="1.5" width="16" height="21" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.8" />
+            <rect x="4.5" y="4" width="11" height="13.5" rx="0.6" fill="currentColor" opacity="0.22" />
+            <rect x="7.5" y="19.2" width="5" height="1.8" rx="0.9" fill="currentColor" />
+          </svg>
+          <span>Portrait</span>
+        </button>
+        <button type="button" class="mount-btn" id="mount-portrait-inverted" data-mount="portrait-inverted" title="Portrait Inverted — buttons at top (480×800)">
+          <svg viewBox="0 0 20 24" width="13" height="16" aria-hidden="true">
+            <rect x="2" y="1.5" width="16" height="21" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.8" />
+            <rect x="4.5" y="6.5" width="11" height="13.5" rx="0.6" fill="currentColor" opacity="0.22" />
+            <rect x="7.5" y="3" width="5" height="1.8" rx="0.9" fill="currentColor" />
+          </svg>
+          <span>Portrait Inv</span>
+        </button>
+        <button type="button" class="mount-btn" id="mount-landscape" data-mount="landscape" title="Landscape — buttons on right (800×480)">
+          <svg viewBox="0 0 24 20" width="16" height="13" aria-hidden="true">
+            <rect x="1.5" y="2" width="21" height="16" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.8" />
+            <rect x="4" y="4.5" width="13.5" height="11" rx="0.6" fill="currentColor" opacity="0.22" />
+            <rect x="19.2" y="7.5" width="1.8" height="5" rx="0.9" fill="currentColor" />
+          </svg>
+          <span>Landscape</span>
+        </button>
+        <button type="button" class="mount-btn" id="mount-landscape-inverted" data-mount="landscape-inverted" title="Landscape Inverted — buttons on left (800×480)">
+          <svg viewBox="0 0 24 20" width="16" height="13" aria-hidden="true">
+            <rect x="1.5" y="2" width="21" height="16" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.8" />
+            <rect x="6.5" y="4.5" width="13.5" height="11" rx="0.6" fill="currentColor" opacity="0.22" />
+            <rect x="3" y="7.5" width="1.8" height="5" rx="0.9" fill="currentColor" />
+          </svg>
+          <span>Landscape Inv</span>
+        </button>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-ghost" id="btn-slideshow-settings" title="Edit /frame.cfg slideshow timer & shuffle settings">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="10" cy="10" r="7.5" />
+            <polyline points="10 6 10 10.2 13 12" />
+          </svg>
+          <span>Slideshow</span>
+        </button>
+        <button type="button" class="btn btn-ghost" id="btn-default-settings" title="Edit default settings for newly added photos">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="3" y1="5" x2="17" y2="5" />
+            <line x1="3" y1="10" x2="17" y2="10" />
+            <line x1="3" y1="15" x2="17" y2="15" />
+            <circle cx="7" cy="5" r="2" fill="var(--surface)" />
+            <circle cx="13" cy="10" r="2" fill="var(--surface)" />
+            <circle cx="8" cy="15" r="2" fill="var(--surface)" />
+          </svg>
+          <span>Defaults</span>
+        </button>
+        <div class="sync-pill" id="sync-status-pill" data-state="synced" role="status" aria-live="polite">
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span id="sync-status-text">Synced</span>
+        </div>
+        <button type="button" class="btn btn-primary" id="btn-add-photos">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="10" y1="4" x2="10" y2="16" />
+            <line x1="4" y1="10" x2="16" y2="10" />
+          </svg>
+          <span>Add Photos</span>
+        </button>
+        <input type="file" id="file-upload-input" multiple accept=".jpg,.jpeg,.png,.webp,.heic,.heif,.bmp,.gif,.tif,.tiff,image/*" hidden />
+      </div>
+    </header>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace">
+      <!-- Left Gallery Pane -->
+      <section class="gallery-pane" id="gallery-pane" aria-label="Photo gallery">
+        <div class="gallery-header">
+          <div class="gallery-meta">
+            <h2 id="gallery-count">0 Photos</h2>
+            <span class="order-hint" id="playback-order-hint">Alphabetical order</span>
+          </div>
+          <span class="drop-hint">Drop photos anywhere to sync</span>
+        </div>
+
+        <div class="heif-banner hidden" id="heif-warning-banner" role="note">
+          HEIC/HEIF decoder not installed in this Python environment. Launch with <code>uv run studio/app.py</code> for iPhone HEIC support.
+        </div>
+
+        <div class="gallery-grid" id="gallery-grid" role="list"></div>
+
+        <div class="gallery-empty hidden" id="gallery-empty">
+          <div class="empty-card">
+            <div class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 36 36" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="6" width="28" height="24" rx="3" />
+                <circle cx="12.5" cy="14" r="2.5" />
+                <path d="M5 26l7.5-7.5 5 5 4.5-4.5 9 7" />
+              </svg>
+            </div>
+            <h3>Your frame has no photos yet</h3>
+            <p>Drag and drop JPG, PNG, WebP, HEIC, GIF, TIFF, or BMP images anywhere on this window to convert and sync them directly to <code>/processed</code>.</p>
+            <button type="button" class="btn btn-primary" id="btn-empty-upload">Choose Photos</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Stage & Inspector Pane -->
+      <aside class="inspector-pane" id="inspector-pane" aria-label="Selected image editor">
+        <div class="inspector-empty" id="inspector-empty">
+          <p>Select a photo from the gallery to frame, dither, and fine-tune it for your Xteink X4.</p>
+        </div>
+
+        <div class="inspector-content hidden" id="inspector-content">
+          <!-- Hardware Bezel Stage -->
+          <div class="stage-section">
+            <div class="stage-header">
+              <div class="selected-file-info">
+                <h2 id="selected-filename">photo.jpg</h2>
+                <span class="file-dims" id="selected-meta">—</span>
+              </div>
+              <div class="stage-view-toggles">
+                <button type="button" class="btn btn-tiny" id="btn-peek-original" title="Hold to preview original continuous-tone image">
+                  Hold: Original
+                </button>
+                <button type="button" class="btn btn-tiny" id="btn-toggle-1to1" title="Toggle true 1:1 native pixel inspection (no scaling blur)">
+                  1:1 Pixels
+                </button>
+              </div>
+            </div>
+
+            <div class="bezel-stage" id="bezel-stage">
+              <div class="x4-bezel" id="x4-device-bezel" data-mount="portrait">
+                <div class="x4-screen" id="preview-viewport" title="Drag to pan and scroll to zoom when in Cover mode">
+                  <img id="preview-img" alt="Dithered e-ink preview" draggable="false" />
+                  <canvas id="pan-canvas" class="hidden" aria-hidden="true"></canvas>
+                  <img id="original-peek-img" class="hidden" alt="Original un-dithered photo" draggable="false" />
+                  <div class="viewport-hint" id="viewport-pan-hint">Drag to pan · Scroll to zoom</div>
+                </div>
+                <div class="x4-chin" aria-hidden="true">
+                  <span class="x4-btn-pill"></span>
+                  <span class="x4-btn-dot"></span>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-toolbar">
+              <div class="btn-group">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-rot-ccw" title="Rotate 90° counter-clockwise">
+                  <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4.5 8.5A6 6 0 1 1 5.5 14" />
+                    <polyline points="4 4.5 4.5 8.8 8.8 8.3" />
+                  </svg>
+                  <span>-90°</span>
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-rot-cw" title="Rotate 90° clockwise">
+                  <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M15.5 8.5A6 6 0 1 0 14.5 14" />
+                    <polyline points="16 4.5 15.5 8.8 11.2 8.3" />
+                  </svg>
+                  <span>+90°</span>
+                </button>
+              </div>
+
+              <button type="button" class="btn btn-accent btn-sm" id="btn-open-grid">
+                <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <rect x="2.5" y="3" width="4" height="5.5" rx="0.7" />
+                  <rect x="8" y="3" width="4" height="5.5" rx="0.7" />
+                  <rect x="13.5" y="3" width="4" height="5.5" rx="0.7" />
+                  <rect x="2.5" y="11.5" width="4" height="5.5" rx="0.7" />
+                  <rect x="8" y="11.5" width="4" height="5.5" rx="0.7" />
+                  <rect x="13.5" y="11.5" width="4" height="5.5" rx="0.7" />
+                </svg>
+                <span>Compare 2 × 9 Grid</span>
+              </button>
+
+              <button type="button" class="btn btn-danger-ghost btn-sm" id="btn-delete-image" title="Delete photo from /images and /processed">
+                Delete
+              </button>
+            </div>
+          </div>
+
+          <!-- Controls -->
+          <div class="controls-scroll">
+            <!-- Framing -->
+            <section class="control-group" aria-labelledby="heading-framing">
+              <div class="group-heading-row">
+                <h3 id="heading-framing">Framing</h3>
+                <button type="button" class="link-btn" id="btn-reset-crop">Reset crop</button>
+              </div>
+
+              <div class="segmented" role="group" aria-label="Fit mode">
+                <button type="button" class="seg-btn" id="fit-cover" data-fit="cover">Cover (fill screen)</button>
+                <button type="button" class="seg-btn" id="fit-contain" data-fit="contain">Contain (letterbox)</button>
+              </div>
+
+              <div id="cover-controls" class="sub-controls">
+                <label class="slider-row" for="slider-zoom">
+                  <span class="slider-label">Zoom</span>
+                  <span class="slider-val" id="val-zoom">1.00×</span>
+                  <input type="range" id="slider-zoom" min="1.0" max="4.0" step="0.02" value="1.0" data-default="1.0" />
+                </label>
+              </div>
+
+              <div id="contain-controls" class="sub-controls hidden">
+                <span class="field-caption">Letterbox bars</span>
+                <div class="segmented" role="group" aria-label="Letterbox bar color">
+                  <button type="button" class="seg-btn" id="bg-white" data-bg="white">Paper White</button>
+                  <button type="button" class="seg-btn" id="bg-black" data-bg="black">Ink Black</button>
+                </div>
+              </div>
+            </section>
+
+            <!-- Color & Dithering -->
+            <section class="control-group" aria-labelledby="heading-dither">
+              <div class="group-heading-row">
+                <h3 id="heading-dither">Color &amp; Dithering</h3>
+                <button type="button" class="link-btn" id="btn-open-grid-inline">Open 2 × 9 grid</button>
+              </div>
+
+              <div class="segmented" role="group" aria-label="Color mode">
+                <button type="button" class="seg-btn" id="mode-gray4" data-color-mode="gray4">4-Tone Gray (gray4)</button>
+                <button type="button" class="seg-btn" id="mode-bw" data-color-mode="bw">1-Bit B&amp;W (bw)</button>
+              </div>
+
+              <label class="select-row" for="select-dither">
+                <span>Dither algorithm</span>
+                <select id="select-dither">
+                  <option value="floyd-steinberg">Floyd-Steinberg (smooth photo)</option>
+                  <option value="stucki">Stucki (sharp wide kernel)</option>
+                  <option value="jarvis">Jarvis-Judice-Ninke (soft 3-row)</option>
+                  <option value="sierra">Sierra (balanced 3-row)</option>
+                  <option value="sierra-lite">Sierra Lite (crisp 2-row)</option>
+                  <option value="atkinson">Atkinson (classic high-contrast)</option>
+                  <option value="bayer8">Bayer 8×8 (fine halftone)</option>
+                  <option value="bayer4">Bayer 4×4 (retro crosshatch)</option>
+                  <option value="none">None (hard threshold)</option>
+                </select>
+              </label>
+
+              <label class="slider-row" for="slider-dither-strength">
+                <span class="slider-label">Dither strength</span>
+                <span class="slider-val" id="val-dither-strength">1.00</span>
+                <input type="range" id="slider-dither-strength" min="0.0" max="1.5" step="0.05" value="1.0" data-default="1.0" />
+              </label>
+            </section>
+
+            <!-- Tone Fine-Tuning -->
+            <section class="control-group" aria-labelledby="heading-tone">
+              <div class="group-heading-row">
+                <h3 id="heading-tone">Tone Fine-Tuning</h3>
+                <button type="button" class="link-btn" id="btn-reset-tone">Reset sliders</button>
+              </div>
+
+              <div class="toggle-pair">
+                <label class="checkbox-pill" for="chk-auto-contrast">
+                  <input type="checkbox" id="chk-auto-contrast" checked />
+                  <span>Auto-contrast</span>
+                </label>
+                <label class="checkbox-pill" for="chk-invert">
+                  <input type="checkbox" id="chk-invert" />
+                  <span>Invert tones</span>
+                </label>
+              </div>
+
+              <label class="slider-row" for="slider-cutoff" id="row-cutoff">
+                <span class="slider-label">Auto-contrast cutoff</span>
+                <span class="slider-val" id="val-cutoff">1.0%</span>
+                <input type="range" id="slider-cutoff" min="0.0" max="10.0" step="0.2" value="1.0" data-default="1.0" />
+              </label>
+
+              <label class="slider-row" for="slider-brightness">
+                <span class="slider-label">Brightness</span>
+                <span class="slider-val" id="val-brightness">1.00</span>
+                <input type="range" id="slider-brightness" min="0.4" max="1.8" step="0.02" value="1.0" data-default="1.0" />
+              </label>
+
+              <label class="slider-row" for="slider-contrast">
+                <span class="slider-label">Contrast</span>
+                <span class="slider-val" id="val-contrast">1.05</span>
+                <input type="range" id="slider-contrast" min="0.4" max="2.0" step="0.02" value="1.05" data-default="1.05" />
+              </label>
+
+              <label class="slider-row" for="slider-gamma">
+                <span class="slider-label">Gamma</span>
+                <span class="slider-val" id="val-gamma">1.00</span>
+                <input type="range" id="slider-gamma" min="0.4" max="2.2" step="0.02" value="1.0" data-default="1.0" />
+              </label>
+
+              <label class="slider-row" for="slider-sharpen">
+                <span class="slider-label">Sharpen</span>
+                <span class="slider-val" id="val-sharpen">1.15</span>
+                <input type="range" id="slider-sharpen" min="0.0" max="2.5" step="0.05" value="1.15" data-default="1.15" />
+              </label>
+
+              <p class="tip-line">Double-click any slider to reset it individually.</p>
+            </section>
+
+            <!-- Batch Action -->
+            <div class="inspector-footer">
+              <button type="button" class="btn btn-secondary btn-block" id="btn-apply-all">
+                Apply style to all images…
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Full-Window Drag & Drop Overlay -->
+  <div class="drop-overlay hidden" id="drop-overlay" aria-hidden="true">
+    <div class="drop-overlay-box">
+      <svg viewBox="0 0 40 40" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20 28V10" />
+        <polyline points="12 17 20 9 28 17" />
+        <path d="M8 31h24" />
+      </svg>
+      <span>Drop photos to upload &amp; sync to /processed</span>
+    </div>
+  </div>
+
+  <!-- Full-Screen 2 x 9 Color Mode × Dithering Comparison Grid Modal -->
+  <div class="modal-backdrop hidden" id="dither-grid-modal" role="dialog" aria-modal="true" aria-labelledby="grid-modal-title">
+    <div class="grid-modal-panel">
+      <div class="grid-modal-header">
+        <div>
+          <h2 id="grid-modal-title">2 × 9 Color &amp; Dithering Comparison</h2>
+          <p class="grid-subtitle" id="grid-modal-subtitle">Uses current framing and tone sliders. Click any tile to apply immediately to /processed.</p>
+        </div>
+        <div class="grid-modal-controls">
+          <div class="segmented segmented-sm" role="group" aria-label="Grid zoom mode">
+            <button type="button" class="seg-btn active" id="btn-grid-fit" data-grid-zoom="fit">Fit Overview</button>
+            <button type="button" class="seg-btn" id="btn-grid-zoom-mode" data-grid-zoom="1to1">1:1 Pixel Zoom</button>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-grid-reset-tone">Reset Tone Sliders</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-close-grid" aria-label="Close comparison grid">Close</button>
+        </div>
+      </div>
+
+      <div class="grid-pan-notice hidden" id="grid-pan-notice">
+        1:1 Native Pixel Zoom — drag inside any tile to pan all 18 previews in lockstep
+      </div>
+
+      <div class="grid-modal-body" id="grid-modal-body">
+        <section class="grid-mode-section">
+          <div class="grid-section-title">
+            <span class="mode-tag">gray4</span>
+            <h3>4-Tone Hardware Grayscale (Black · Dark Gray · Light Gray · Paper White)</h3>
+          </div>
+          <div class="dither-cards-row" id="grid-row-gray4"></div>
+        </section>
+
+        <section class="grid-mode-section">
+          <div class="grid-section-title">
+            <span class="mode-tag mode-tag-bw">bw</span>
+            <h3>1-Bit Crisp Black &amp; White (Fastest Refresh · Print Look)</h3>
+          </div>
+          <div class="dither-cards-row" id="grid-row-bw"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- Slideshow (/frame.cfg) Modal -->
+  <div class="modal-backdrop hidden" id="slideshow-modal" role="dialog" aria-modal="true" aria-labelledby="slideshow-modal-title">
+    <div class="dialog-panel">
+      <div class="dialog-header">
+        <div>
+          <h2 id="slideshow-modal-title">Slideshow Settings</h2>
+          <p class="dialog-subtitle">Saved directly to <code>/frame.cfg</code> on the SD card root.</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-close-slideshow">Close</button>
+      </div>
+      <form id="slideshow-form" class="dialog-body">
+        <label class="field-row" for="input-interval-minutes">
+          <div>
+            <strong>Change interval (minutes)</strong>
+            <span class="field-help">Time between automatic deep-sleep refreshes (min 0.2 min / 10s).</span>
+          </div>
+          <input type="number" id="input-interval-minutes" min="0.17" max="10080" step="any" value="15" />
+        </label>
+        <label class="field-row" for="input-shuffle">
+          <div>
+            <strong>Shuffle playback</strong>
+            <span class="field-help">Randomize photo order instead of playing alphabetically.</span>
+          </div>
+          <input type="checkbox" id="input-shuffle" class="switch-input" />
+        </label>
+        <label class="field-row" for="input-auto-off">
+          <div>
+            <strong>Auto power-off (hours)</strong>
+            <span class="field-help">Cut battery to 0 µA after N hours (0 = stay on 24/7).</span>
+          </div>
+          <input type="number" id="input-auto-off" min="0" max="720" step="0.5" value="0" />
+        </label>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-ghost" id="btn-cancel-slideshow">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-save-slideshow">Save frame.cfg</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- New-Photo Defaults (/studio_preferences.yaml) Modal -->
+  <div class="modal-backdrop hidden" id="defaults-modal" role="dialog" aria-modal="true" aria-labelledby="defaults-modal-title">
+    <div class="dialog-panel">
+      <div class="dialog-header">
+        <div>
+          <h2 id="defaults-modal-title">Defaults for New Photos</h2>
+          <p class="dialog-subtitle">Saved to <code>/studio_preferences.yaml</code>. Existing photos stay unchanged.</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-close-defaults">Close</button>
+      </div>
+      <form id="defaults-form" class="dialog-body">
+        <div class="dialog-grid-2">
+          <label class="select-row" for="def-color-mode">
+            <span>Color mode</span>
+            <select id="def-color-mode">
+              <option value="gray4">4-Tone Gray (gray4)</option>
+              <option value="bw">1-Bit B&amp;W (bw)</option>
+            </select>
+          </label>
+          <label class="select-row" for="def-dither">
+            <span>Dither</span>
+            <select id="def-dither">
+              <option value="floyd-steinberg">Floyd-Steinberg</option>
+              <option value="stucki">Stucki</option>
+              <option value="jarvis">Jarvis-Judice-Ninke</option>
+              <option value="sierra">Sierra</option>
+              <option value="sierra-lite">Sierra Lite</option>
+              <option value="atkinson">Atkinson</option>
+              <option value="bayer8">Bayer 8×8</option>
+              <option value="bayer4">Bayer 4×4</option>
+              <option value="none">None</option>
+            </select>
+          </label>
+          <label class="select-row" for="def-fit">
+            <span>Fit mode</span>
+            <select id="def-fit">
+              <option value="cover">Cover (fill screen)</option>
+              <option value="contain">Contain (letterbox)</option>
+            </select>
+          </label>
+          <label class="select-row" for="def-background">
+            <span>Letterbox background</span>
+            <select id="def-background">
+              <option value="white">Paper White</option>
+              <option value="black">Ink Black</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="toggle-pair">
+          <label class="checkbox-pill" for="def-auto-contrast">
+            <input type="checkbox" id="def-auto-contrast" checked />
+            <span>Auto-contrast</span>
+          </label>
+          <label class="checkbox-pill" for="def-invert">
+            <input type="checkbox" id="def-invert" />
+            <span>Invert tones</span>
+          </label>
+        </div>
+
+        <div class="dialog-grid-2">
+          <label class="field-compact" for="def-brightness">
+            <span>Brightness</span>
+            <input type="number" id="def-brightness" min="0.4" max="1.8" step="0.02" value="1.0" />
+          </label>
+          <label class="field-compact" for="def-contrast">
+            <span>Contrast</span>
+            <input type="number" id="def-contrast" min="0.4" max="2.0" step="0.02" value="1.05" />
+          </label>
+          <label class="field-compact" for="def-gamma">
+            <span>Gamma</span>
+            <input type="number" id="def-gamma" min="0.4" max="2.2" step="0.02" value="1.0" />
+          </label>
+          <label class="field-compact" for="def-sharpen">
+            <span>Sharpen</span>
+            <input type="number" id="def-sharpen" min="0.0" max="2.5" step="0.05" value="1.15" />
+          </label>
+          <label class="field-compact" for="def-cutoff">
+            <span>Auto-contrast cutoff %</span>
+            <input type="number" id="def-cutoff" min="0.0" max="10.0" step="0.2" value="1.0" />
+          </label>
+          <label class="field-compact" for="def-dither-strength">
+            <span>Dither strength</span>
+            <input type="number" id="def-dither-strength" min="0.0" max="1.5" step="0.05" value="1.0" />
+          </label>
+        </div>
+
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-ghost" id="btn-cancel-defaults">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-save-defaults">Save Defaults</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Apply Style to All Confirmation Modal -->
+  <div class="modal-backdrop hidden" id="apply-all-modal" role="dialog" aria-modal="true" aria-labelledby="apply-all-title">
+    <div class="dialog-panel dialog-panel-sm">
+      <div class="dialog-header">
+        <div>
+          <h2 id="apply-all-title">Apply Style to All Images</h2>
+          <p class="dialog-subtitle" id="apply-all-summary">Copies this photo's style to every photo in the gallery while keeping each photo's rotation and crop.</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-close-apply-all">Close</button>
+      </div>
+      <div class="dialog-body">
+        <label class="checkbox-row" for="chk-apply-include-tone">
+          <input type="checkbox" id="chk-apply-include-tone" checked />
+          <span>Include tone sliders (brightness, contrast, gamma, sharpen, auto-contrast, dither strength, invert)</span>
+        </label>
+        <label class="checkbox-row" for="chk-apply-save-default">
+          <input type="checkbox" id="chk-apply-save-default" checked />
+          <span>Also save as default for newly added photos</span>
+        </label>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-ghost" id="btn-cancel-apply-all">Cancel</button>
+          <button type="button" class="btn btn-primary" id="btn-confirm-apply-all">Apply &amp; Sync All</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

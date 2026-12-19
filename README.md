@@ -2,63 +2,40 @@
 
 [![Build & Test](https://github.com/sumitgouthaman/xteinkv4-photo-frame/actions/workflows/build.yml/badge.svg)](https://github.com/sumitgouthaman/xteinkv4-photo-frame/actions/workflows/build.yml)
 
-Minimal, battery-focused custom firmware and `uv` SD-card reconciliation tool that turns an **Xteink X4** (`ESP32-C3`, plus optional targets for `X4 Classic` / `X4 Pro`) into a dedicated black-and-white (or 4-tone grayscale) digital photo frame.
+Minimal, battery-focused custom firmware and a local `uv` web studio (`studio/`) that turns an **Xteink X4** (`ESP32-C3`, plus optional targets for `X4 Classic` / `X4 Pro`) into a dedicated 4-tone grayscale or 1-bit black-and-white digital photo frame.
 
 ## SD Card Layout
 
 ```text
 <SD_CARD_ROOT>/
-├── images/             # Drop your raw HEIC / JPG / PNG / WebP / GIF / TIFF photos here
-├── processed/          # Auto-managed by sync_images.py (panel-ready 800x480 BMPs)
-├── comparisons/        # Created on demand by --compare (giant 1:1 option grid PNGs)
-├── photo_frame.toml    # Auto-created config file (dithering, interval, orientation, etc.)
-└── sync_images.py      # (Optional) copy tools/sync_images.py right onto the SD card
+├── frame.cfg                     # Top-level slideshow config read by ESP32 firmware (interval, shuffle, auto-off)
+├── studio_preferences.yaml       # Studio settings (mount orientation & defaults for newly added photos)
+├── images/                       # Original source photos (HEIC / JPG / PNG / WebP / GIF / TIFF / BMP)
+└── processed/
+    ├── per_image_settings.yaml   # Per-image rotation, crop/pan/zoom, color mode, dithering, and tone sliders
+    └── *.bmp                     # Auto-synced panel-ready 800x480 BMPs (clean source stems, alphabetical)
 ```
 
-## 1. Prepare & Reconcile Photos (with `uv`)
+## 1. Manage & Sync Photos with the Local Web Studio
 
-You only need [`uv`](https://docs.astral.sh/uv/) installed — dependencies (`pillow`, `pillow-heif`, `numpy`) are fetched automatically in an isolated cache with zero setup, including native iPhone/iPad `.heic` / `.heif` photo support:
+You only need [`uv`](https://docs.astral.sh/uv/) installed — dependencies (`fastapi`, `uvicorn`, `pillow`, `pillow-heif`, `python-multipart`, `pyyaml`) are fetched automatically with zero setup:
 
 ```bash
-uv run tools/sync_images.py /path/to/sdcard
+uv run studio/app.py /path/to/sdcard
 ```
 
-*(If you copy `tools/sync_images.py` onto the root of your SD card, you can simply run `uv run /path/to/sdcard/sync_images.py` with no path arguments.)*
+*(You can also download and unzip `xteink-x4-studio.zip` from the [Latest Release](https://github.com/sumitgouthaman/xteinkv4-photo-frame/releases/latest) without cloning the repo. If you copy the `studio/` folder onto your SD card root, you can launch with `uv run studio/app.py` with no path argument.)*
 
-### What `sync_images.py` does:
-1. Creates `images/`, `processed/`, and a commented `photo_frame.toml` on first run (defaulting to **`gray4` 4-tone grayscale + `floyd-steinberg` dithering + `auto_rotate = true`** for natural photographs).
-2. Converts new or modified photos (including `.heic`/`.heif`, `.jpg`, `.png`, `.webp`, `.gif`, `.tiff`, `.bmp`) in `images/` into `800×480` panel-ready `.bmp` files in `processed/`.
-3. Skips already up-to-date images, automatically deletes stale files from `processed/` when you remove photos from `images/`, and re-converts all photos automatically whenever you change dithering or framing settings.
+Launching `studio/app.py` automatically opens your browser to the local studio UI (pass `--no-browser` or `--port <N>` if desired).
 
-### Compare All Processing Combinations (`--compare`):
+### Studio Features
+* **Drag-and-drop & live sync:** Drop images anywhere in the window (or click **Add Photos**) to import them into `images/` and immediately write panel-ready `800×480` BMPs into `processed/`. Pre-existing photos in `images/` are auto-imported on startup, and deleting a photo removes it from `images/`, `processed/*.bmp`, and `processed/per_image_settings.yaml`.
+* **Mount vs. photo orientation:** Always rotate each photo (`0°`, `90°`, `180°`, `270°`) so it looks right-side-up on your monitor. Pick how the X4 reader is physically mounted (**Portrait**, **Portrait Inverted**, **Landscape**, or **Landscape Inverted**); the studio rotates the exported `800×480` BMP buffer internally and immediately re-syncs `processed/`.
+* **Interactive framing:** Choose **Cover** (drag directly on the X4 bezel screen to pan and scroll to zoom) or **Contain** (paper white or ink black letterbox bars).
+* **Color mode, dithering & `2 × 9` comparison grid:** Per-photo toggle between `gray4` (4-tone hardware grayscale) and `bw` (1-bit pure black & white) with 9 dithering algorithms (`floyd-steinberg`, `stucki`, `jarvis`, `sierra`, `sierra-lite`, `atkinson`, `bayer8`, `bayer4`, `none`). Click **Compare 2 × 9 Grid** to view all 18 combinations side-by-side with **1:1 Native Pixel Zoom** (lockstep panning across all 18 tiles).
+* **Fine-tuning sliders & defaults:** Adjust auto-contrast, cutoff, brightness, contrast, gamma, sharpen, dither strength, and invert per image (double-click any slider to reset individually). Configure **Slideshow** (`frame.cfg`), **Defaults** for newly added photos (`studio_preferences.yaml`), and optionally **Apply style to all images**.
 
-Not sure which dithering algorithm, color mode, framing, or gamma looks best on your photos? Generate a giant 1:1 native-resolution comparison grid PNG (`114` panels per photo: `6` framing/histogram references + `108` color-mode × tone-profile × dither combinations, each labeled with its exact CLI flags) into `comparisons/`:
-
-```bash
-# Generate giant comparison grid PNGs for every photo in <sdcard>/images/:
-uv run tools/sync_images.py /path/to/sdcard --compare
-
-# Or test a single photo file directly (including .heic):
-uv run tools/sync_images.py /path/to/IMG_1234.HEIC --compare
-```
-
-### Useful CLI Overrides (or edit `photo_frame.toml`):
-
-```bash
-# Switch from default 4-tone grayscale (gray4 + floyd-steinberg) to crisp 1-bit B&W:
-uv run tools/sync_images.py /path/to/sdcard --color-mode bw --dither stucki
-
-# Classic high-contrast Macintosh / newspaper 1-bit Atkinson look:
-uv run tools/sync_images.py /path/to/sdcard --color-mode bw --dither atkinson
-
-# Disable automatic 90-degree rotation of opposite-aspect photos and letterbox instead:
-uv run tools/sync_images.py /path/to/sdcard --no-auto-rotate --fit contain
-
-# Cycle every 15 mins for 10 hours, then cut battery power (0 uA) overnight:
-uv run tools/sync_images.py /path/to/sdcard --interval-minutes 15 --auto-off-hours 10
-```
-
-Supported `--dither` modes: `floyd-steinberg` (default), `stucki`, `jarvis`, `sierra`, `sierra-lite`, `atkinson`, `bayer8`, `bayer4`, `none`.
+Every change made in the studio is immediately written and synced to `/processed`.
 
 ## 2. Backup & Flash Firmware
 
@@ -70,7 +47,7 @@ uvx --from esptool esptool.py --chip esp32c3 read_flash 0x0 0x1000000 x4_backup.
 ```
 
 ### Step B (Option 1): Flash prebuilt `.bin` from GitHub Releases (no PlatformIO needed)
-1. Download **`xteink-x4-photo-frame.bin`** directly from the [Latest Release](https://github.com/sumitgouthaman/xteinkv4-photo-frame/releases/latest) *(no unzipping required; `sync_images.py` is also attached there for convenience)*.
+1. Download **`xteink-x4-photo-frame.bin`** directly from the [Latest Release](https://github.com/sumitgouthaman/xteinkv4-photo-frame/releases/latest).
 2. Flash in Chrome/Edge via [crosspointreader.com/#flash-tools](https://crosspointreader.com/#flash-tools) (**X4** → **Custom .bin**), or via CLI:
    ```bash
    uvx --from esptool esptool.py --chip esp32c3 --baud 921600 write_flash 0x10000 xteink-x4-photo-frame.bin
@@ -91,10 +68,10 @@ uvx --from platformio pio run -e xteink_x4 --target upload
 
 ## 4. Running Host Tests
 
-To run the end-to-end Python image-sync tests and C++20 host firmware simulation (requires `uv` and a C++20 compiler such as `g++`):
+To run the end-to-end `studio/` server/imaging tests, C++20 host firmware simulation, and release version resolver tests (requires `uv` and a C++20 compiler such as `g++`):
 
 ```bash
-python3 tests/verify_host.py
+uv run tests/verify_host.py
 ```
 
 ## License
