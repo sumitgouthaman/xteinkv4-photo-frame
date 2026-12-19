@@ -29,7 +29,10 @@
     gridRenderToken: 0,
     sourceCache: new Map(), // key: `${id}:${rotation}` -> HTMLImageElement
     pendingPatch: {},
+    pendingPatchImageId: null,
     patchTimer: null,
+    patchInFlight: false,
+    queuedPatchById: new Map(), // imageId -> coalesced patch object
     activeDrag: null,
     gridDrag: null,
     dropDepth: 0,
@@ -186,7 +189,7 @@
     grid.querySelectorAll(".photo-card").forEach((el) => existingCards.set(el.dataset.id, el));
 
     const keepIds = new Set();
-    data.images.forEach((img) => {
+    data.images.forEach((img, idx) => {
       keepIds.add(img.id);
       let card = existingCards.get(img.id);
       if (!card) {
@@ -233,26 +236,35 @@
       }
 
       card.classList.toggle("selected", img.id === appState.selectedId);
-      const thumb = card.querySelector("img");
-      const targetSrc = buildPreviewUrl(img.id, img.render_signature);
-      if (thumb.dataset.sig !== img.render_signature) {
-        thumb.src = targetSrc;
-        thumb.alt = img.filename;
-        thumb.dataset.sig = img.render_signature;
+      const s = img.settings;
+      const renderKey = `${img.render_signature}|${img.filename}|${img.rel_path}|${s.color_mode}|${s.dither}|${s.rotation}`;
+      if (card.dataset.renderKey !== renderKey) {
+        const thumb = card.querySelector("img");
+        const targetSrc = buildPreviewUrl(img.id, img.render_signature);
+        if (thumb.dataset.sig !== img.render_signature) {
+          thumb.src = targetSrc;
+          thumb.alt = img.filename;
+          thumb.dataset.sig = img.render_signature;
+        }
+
+        const nameEl = card.querySelector(".photo-card-name");
+        nameEl.textContent = img.filename;
+        nameEl.title = img.rel_path;
+
+        const modeClass = s.color_mode === "bw" ? "badge-bw" : "badge-gray4";
+        const rotBadge = s.rotation ? `<span class="badge badge-rot">${s.rotation}°</span>` : "";
+        card.querySelector(".photo-card-badges").innerHTML =
+          `<span class="badge ${modeClass}">${s.color_mode}</span>` +
+          `<span class="badge">${s.dither}</span>` +
+          rotBadge;
+
+        card.dataset.renderKey = renderKey;
       }
 
-      card.querySelector(".photo-card-name").textContent = img.filename;
-      card.querySelector(".photo-card-name").title = img.rel_path;
-
-      const s = img.settings;
-      const modeClass = s.color_mode === "bw" ? "badge-bw" : "badge-gray4";
-      const rotBadge = s.rotation ? `<span class="badge badge-rot">${s.rotation}°</span>` : "";
-      card.querySelector(".photo-card-badges").innerHTML =
-        `<span class="badge ${modeClass}">${s.color_mode}</span>` +
-        `<span class="badge">${s.dither}</span>` +
-        rotBadge;
-
-      grid.appendChild(card);
+      const atIndex = grid.children[idx];
+      if (atIndex !== card) {
+        grid.insertBefore(card, atIndex || null);
+      }
     });
 
     existingCards.forEach((el, id) => {
@@ -260,9 +272,75 @@
     });
   }
 
+  function computeFraming(srcW, srcH, targetW, targetH, zoomRaw, panXRaw, panYRaw) {
+    const containScale = Math.min(targetW / srcW, targetH / srcH);
+    const coverScale = Math.max(targetW / srcW, targetH / srcH);
+    const zoom = Math.max(-1.0, Math.min(3.0, Number(zoomRaw) || 0.0));
+    const effScale =
+      zoom >= 0.0
+        ? coverScale * (1.0 + zoom)
+        : containScale + (1.0 + zoom) * (coverScale - containScale);
+
+    const panX = Math.max(0.0, Math.min(1.0, panXRaw ?? 0.5));
+    const panY = Math.max(0.0, Math.min(1.0, panYRaw ?? 0.5));
+
+    let dstX, dstW, cropW, slackX, srcLeft;
+    const scaledW = srcW * effScale;
+    if (scaledW >= targetW - 1e-6) {
+      dstX = 0;
+      dstW = targetW;
+      cropW = Math.min(srcW, targetW / effScale);
+      slackX = Math.max(0.0, srcW - cropW);
+      srcLeft = panX * slackX;
+    } else {
+      dstW = Math.max(1, Math.min(targetW, Math.round(scaledW)));
+      dstX = Math.floor((targetW - dstW) / 2);
+      cropW = srcW;
+      slackX = 0.0;
+      srcLeft = 0.0;
+    }
+
+    let dstY, dstH, cropH, slackY, srcTop;
+    const scaledH = srcH * effScale;
+    if (scaledH >= targetH - 1e-6) {
+      dstY = 0;
+      dstH = targetH;
+      cropH = Math.min(srcH, targetH / effScale);
+      slackY = Math.max(0.0, srcH - cropH);
+      srcTop = panY * slackY;
+    } else {
+      dstH = Math.max(1, Math.min(targetH, Math.round(scaledH)));
+      dstY = Math.floor((targetH - dstH) / 2);
+      cropH = srcH;
+      slackY = 0.0;
+      srcTop = 0.0;
+    }
+
+    return { effScale, srcLeft, srcTop, cropW, cropH, dstX, dstY, dstW, dstH, slackX, slackY };
+  }
+
+  function canPanImage(img) {
+    if (!img) return false;
+    const s = img.settings;
+    if (!img.source_width || !img.source_height) {
+      return s.zoom > -0.999;
+    }
+    const swapped = s.rotation === 90 || s.rotation === 270;
+    const srcW = swapped ? img.source_height : img.source_width;
+    const srcH = swapped ? img.source_width : img.source_height;
+    const { w: targetW, h: targetH } = logicalSize();
+    const f = computeFraming(srcW, srcH, targetW, targetH, s.zoom, s.pan_x, s.pan_y);
+    return f.slackX > 1 || f.slackY > 1;
+  }
+
   function formatSliderValue(id, value) {
     const num = Number(value);
-    if (id === "zoom") return `${num.toFixed(2)}×`;
+    if (id === "zoom") {
+      if (num <= -0.995) return "-1.00 · Contain";
+      if (num < -0.005) return `${num.toFixed(2)} · Letterbox`;
+      if (num <= 0.005) return "0.00 · Cover";
+      return `+${num.toFixed(2)}×`;
+    }
     if (id === "cutoff") return `${num.toFixed(1)}%`;
     return num.toFixed(2);
   }
@@ -296,8 +374,10 @@
     const bezel = $("x4-device-bezel");
     bezel.dataset.mount = mount;
     const viewport = $("preview-viewport");
+    const panEnabled = canPanImage(img);
     viewport.classList.toggle("zoom-1to1", appState.is1to1);
-    viewport.classList.toggle("can-pan", s.fit === "cover");
+    viewport.classList.toggle("can-pan", panEnabled);
+    $("viewport-pan-hint").textContent = panEnabled ? "Drag to pan · Scroll to zoom" : "Scroll to zoom";
     $("btn-toggle-1to1").classList.toggle("active", appState.is1to1);
 
     const previewImg = $("preview-img");
@@ -312,11 +392,9 @@
     ensureSourceImage(img.id, s.rotation).catch(() => {});
 
     // Framing controls
-    document.querySelectorAll("[data-fit]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.fit === s.fit);
-    });
-    $("cover-controls").classList.toggle("hidden", s.fit !== "cover");
-    $("contain-controls").classList.toggle("hidden", s.fit !== "contain");
+    $("btn-zoom-contain").classList.toggle("active", Math.abs(s.zoom + 1.0) < 0.01);
+    $("btn-zoom-cover").classList.toggle("active", Math.abs(s.zoom) < 0.01);
+    $("contain-controls").classList.toggle("hidden", s.zoom >= -0.005);
     document.querySelectorAll("[data-bg]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.bg === s.background);
     });
@@ -347,6 +425,20 @@
   }
 
   function applyState(newState, preferredSelectedId = null) {
+    // Preserve any optimistic tweaks that have not yet finished syncing to disk.
+    newState.images.forEach((img) => {
+      const queued = appState.queuedPatchById.get(img.id);
+      if (queued) {
+        Object.assign(img.settings, queued);
+      }
+      if (
+        appState.pendingPatchImageId === img.id &&
+        Object.keys(appState.pendingPatch).length > 0
+      ) {
+        Object.assign(img.settings, appState.pendingPatch);
+      }
+    });
+
     appState.data = newState;
     const ids = new Set(newState.images.map((i) => i.id));
     if (preferredSelectedId && ids.has(preferredSelectedId)) {
@@ -368,7 +460,7 @@
     renderInspector();
   }
 
-  // Interactive pan/zoom canvas preview
+  // Interactive pan/zoom canvas preview (supports negative letterbox zoom too!)
   function drawPanCanvas(sourceImg, settings) {
     const canvas = $("pan-canvas");
     const { w: targetW, h: targetH } = logicalSize();
@@ -377,25 +469,39 @@
       canvas.height = targetH;
     }
     const ctx = canvas.getContext("2d");
-    const srcW = sourceImg.naturalWidth;
-    const srcH = sourceImg.naturalHeight;
-    const zoom = Math.max(1.0, Math.min(4.0, settings.zoom));
-    const effScale = Math.max(targetW / srcW, targetH / srcH) * zoom;
-    const cropW = Math.min(srcW, targetW / effScale);
-    const cropH = Math.min(srcH, targetH / effScale);
-    const slackX = Math.max(0, srcW - cropW);
-    const slackY = Math.max(0, srcH - cropH);
-    const sx = Math.max(0, Math.min(1, settings.pan_x)) * slackX;
-    const sy = Math.max(0, Math.min(1, settings.pan_y)) * slackY;
+    const f = computeFraming(
+      sourceImg.naturalWidth,
+      sourceImg.naturalHeight,
+      targetW,
+      targetH,
+      settings.zoom,
+      settings.pan_x,
+      settings.pan_y
+    );
 
-    ctx.fillStyle = "#000";
+    ctx.fillStyle = settings.background === "black" ? "#000000" : "#ffffff";
     ctx.fillRect(0, 0, targetW, targetH);
-    ctx.drawImage(sourceImg, sx, sy, cropW, cropH, 0, 0, targetW, targetH);
+    ctx.drawImage(sourceImg, f.srcLeft, f.srcTop, f.cropW, f.cropH, f.dstX, f.dstY, f.dstW, f.dstH);
     canvas.classList.remove("hidden");
   }
 
-  // Mutations & immediate sync
-  async function commitPatch(imageId, patch) {
+  // Mutations & immediate sync (single-flight coalescing queue)
+  function enqueuePatch(imageId, patch) {
+    const existing = appState.queuedPatchById.get(imageId) || {};
+    appState.queuedPatchById.set(imageId, { ...existing, ...patch });
+    if (!appState.patchInFlight) {
+      drainPatchQueue();
+    }
+  }
+
+  async function drainPatchQueue() {
+    if (appState.patchInFlight || appState.queuedPatchById.size === 0) return;
+    const nextEntry = appState.queuedPatchById.entries().next().value;
+    if (!nextEntry) return;
+    const [imageId, patch] = nextEntry;
+    appState.queuedPatchById.delete(imageId);
+
+    appState.patchInFlight = true;
     beginSync("Syncing to /processed…");
     try {
       const res = await apiJson(`/api/images/${encodeURIComponent(imageId)}`, {
@@ -403,7 +509,9 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-      $("pan-canvas").classList.add("hidden");
+      if (!appState.queuedPatchById.has(imageId)) {
+        $("pan-canvas").classList.add("hidden");
+      }
       applyState(res.state, appState.selectedId);
       endSync();
       if (appState.gridOpen && imageId === appState.selectedId) {
@@ -412,14 +520,40 @@
     } catch (err) {
       $("pan-canvas").classList.add("hidden");
       endSync(err.message);
+    } finally {
+      appState.patchInFlight = false;
+      if (appState.queuedPatchById.size > 0) {
+        drainPatchQueue();
+      }
     }
+  }
+
+  function commitPatch(imageId, patch) {
+    const img = appState.data?.images.find((i) => i.id === imageId);
+    if (img) {
+      Object.assign(img.settings, patch);
+    }
+    if (appState.pendingPatchImageId === imageId && Object.keys(appState.pendingPatch).length > 0) {
+      patch = { ...appState.pendingPatch, ...patch };
+      appState.pendingPatch = {};
+      appState.pendingPatchImageId = null;
+      if (appState.patchTimer) {
+        window.clearTimeout(appState.patchTimer);
+        appState.patchTimer = null;
+      }
+    }
+    enqueuePatch(imageId, patch);
   }
 
   function queuePatch(patch, delayMs = 130) {
     const img = getSelectedImage();
     if (!img) return;
+    if (appState.pendingPatchImageId && appState.pendingPatchImageId !== img.id) {
+      flushPendingPatch();
+    }
     // Optimistically reflect local state for smooth UI feedback
     Object.assign(img.settings, patch);
+    appState.pendingPatchImageId = img.id;
     appState.pendingPatch = { ...appState.pendingPatch, ...patch };
     if (appState.patchTimer) {
       window.clearTimeout(appState.patchTimer);
@@ -434,11 +568,12 @@
       window.clearTimeout(appState.patchTimer);
       appState.patchTimer = null;
     }
-    const img = getSelectedImage();
+    const imageId = appState.pendingPatchImageId;
     const patch = appState.pendingPatch;
     appState.pendingPatch = {};
-    if (!img || Object.keys(patch).length === 0) return;
-    commitPatch(img.id, patch);
+    appState.pendingPatchImageId = null;
+    if (!imageId || Object.keys(patch).length === 0) return;
+    enqueuePatch(imageId, patch);
   }
 
   function rotateImageBy(imageId, deltaCw) {
@@ -711,7 +846,7 @@
     const d = appState.data.preferences.defaults;
     $("def-color-mode").value = d.color_mode;
     $("def-dither").value = d.dither;
-    $("def-fit").value = d.fit;
+    $("def-zoom").value = d.zoom;
     $("def-background").value = d.background;
     $("def-auto-contrast").checked = Boolean(d.auto_contrast);
     $("def-invert").checked = Boolean(d.invert);
@@ -732,8 +867,9 @@
     const img = getSelectedImage();
     if (!img || !appState.data) return;
     const s = img.settings;
+    $("chk-apply-include-zoom").checked = false;
     $("apply-all-summary").textContent =
-      `Copies ${s.color_mode} · ${s.dither} · ${s.fit} from "${img.filename}" to all ${appState.data.images.length} photos while preserving each photo's rotation and crop.`;
+      `Copies ${s.color_mode} · ${s.dither} from "${img.filename}" to all ${appState.data.images.length} photos while preserving each photo's rotation and crop.`;
     $("apply-all-modal").classList.remove("hidden");
   }
 
@@ -809,11 +945,11 @@
     peekBtn.addEventListener("pointerleave", hideOrig);
     peekBtn.addEventListener("pointercancel", hideOrig);
 
-    // Interactive pan & wheel zoom on preview viewport
+    // Interactive pan & wheel zoom on preview viewport (works in letterbox zoom too)
     const viewport = $("preview-viewport");
     viewport.addEventListener("pointerdown", async (ev) => {
       const img = getSelectedImage();
-      if (!img || img.settings.fit !== "cover") return;
+      if (!img || !canPanImage(img)) return;
       ev.preventDefault();
       viewport.setPointerCapture(ev.pointerId);
       viewport.classList.add("panning");
@@ -842,12 +978,7 @@
       const { w: targetW, h: targetH } = logicalSize();
       const srcW = drag.srcImg?.naturalWidth || targetW;
       const srcH = drag.srcImg?.naturalHeight || targetH;
-      const zoom = Math.max(1.0, Math.min(4.0, img.settings.zoom));
-      const effScale = Math.max(targetW / srcW, targetH / srcH) * zoom;
-      const cropW = Math.min(srcW, targetW / effScale);
-      const cropH = Math.min(srcH, targetH / effScale);
-      const slackX = srcW - cropW;
-      const slackY = srcH - cropH;
+      const f = computeFraming(srcW, srcH, targetW, targetH, img.settings.zoom, img.settings.pan_x, img.settings.pan_y);
 
       const dxScreen = ev.clientX - drag.startX;
       const dyScreen = ev.clientY - drag.startY;
@@ -856,11 +987,11 @@
 
       let nextPanX = drag.startPanX;
       let nextPanY = drag.startPanY;
-      if (slackX > 1) {
-        nextPanX = Math.max(0, Math.min(1, drag.startPanX - dxLogical / (slackX * effScale)));
+      if (f.slackX > 1) {
+        nextPanX = Math.max(0, Math.min(1, drag.startPanX - dxLogical / (f.slackX * f.effScale)));
       }
-      if (slackY > 1) {
-        nextPanY = Math.max(0, Math.min(1, drag.startPanY - dyLogical / (slackY * effScale)));
+      if (f.slackY > 1) {
+        nextPanY = Math.max(0, Math.min(1, drag.startPanY - dyLogical / (f.slackY * f.effScale)));
       }
 
       img.settings.pan_x = nextPanX;
@@ -884,13 +1015,20 @@
       "wheel",
       async (ev) => {
         const img = getSelectedImage();
-        if (!img || img.settings.fit !== "cover") return;
+        if (!img) return;
         ev.preventDefault();
-        const delta = ev.deltaY < 0 ? 0.1 : -0.1;
-        const nextZoom = Math.max(1.0, Math.min(4.0, Number((img.settings.zoom + delta).toFixed(2))));
+        const delta = ev.deltaY < 0 ? 0.08 : -0.08;
+        let nextZoom = Math.max(-1.0, Math.min(3.0, Number((img.settings.zoom + delta).toFixed(2))));
+        // Snap crisply onto exact Cover (0.0) when crossing within 0.04
+        if (Math.abs(nextZoom) <= 0.04 && Math.abs(img.settings.zoom) > 0.04) {
+          nextZoom = 0.0;
+        }
         if (nextZoom === img.settings.zoom) return;
         img.settings.zoom = nextZoom;
         syncSliderDisplay("slider-zoom", "val-zoom", nextZoom, "zoom");
+        $("btn-zoom-contain").classList.toggle("active", Math.abs(nextZoom + 1.0) < 0.01);
+        $("btn-zoom-cover").classList.toggle("active", Math.abs(nextZoom) < 0.01);
+        $("contain-controls").classList.toggle("hidden", nextZoom >= -0.005);
         try {
           const srcImg = await ensureSourceImage(img.id, img.settings.rotation);
           drawPanCanvas(srcImg, img.settings);
@@ -919,12 +1057,15 @@
     $("btn-open-grid-inline").addEventListener("click", openDitherGrid);
 
     // Framing controls
-    document.querySelectorAll("[data-fit]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const img = getSelectedImage();
-        if (!img) return;
-        commitPatch(img.id, { fit: btn.dataset.fit });
-      });
+    $("btn-zoom-contain").addEventListener("click", () => {
+      const img = getSelectedImage();
+      if (!img) return;
+      commitPatch(img.id, { zoom: -1.0 });
+    });
+    $("btn-zoom-cover").addEventListener("click", () => {
+      const img = getSelectedImage();
+      if (!img) return;
+      commitPatch(img.id, { zoom: 0.0 });
     });
     document.querySelectorAll("[data-bg]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -936,7 +1077,7 @@
     $("btn-reset-crop").addEventListener("click", () => {
       const img = getSelectedImage();
       if (!img) return;
-      commitPatch(img.id, { zoom: 1.0, pan_x: 0.5, pan_y: 0.5 });
+      commitPatch(img.id, { zoom: 0.0, pan_x: 0.5, pan_y: 0.5 });
     });
 
     // Color & dithering controls
@@ -982,8 +1123,11 @@
         const val = parseFloat(input.value);
         $(valId).textContent = formatSliderValue(fmt, val);
         const img = getSelectedImage();
-        if (previewCanvas && img && img.settings.fit === "cover") {
+        if (previewCanvas && img) {
           img.settings.zoom = val;
+          $("btn-zoom-contain").classList.toggle("active", Math.abs(val + 1.0) < 0.01);
+          $("btn-zoom-cover").classList.toggle("active", Math.abs(val) < 0.01);
+          $("contain-controls").classList.toggle("hidden", val >= -0.005);
           ensureSourceImage(img.id, img.settings.rotation)
             .then((srcImg) => drawPanCanvas(srcImg, img.settings))
             .catch(() => {});
@@ -1063,7 +1207,7 @@
             defaults: {
               color_mode: $("def-color-mode").value,
               dither: $("def-dither").value,
-              fit: $("def-fit").value,
+              zoom: parseFloat($("def-zoom").value),
               background: $("def-background").value,
               auto_contrast: $("def-auto-contrast").checked,
               invert: $("def-invert").checked,
@@ -1096,6 +1240,7 @@
       const img = getSelectedImage();
       if (!img) return;
       const includeTone = $("chk-apply-include-tone").checked;
+      const includeZoom = $("chk-apply-include-zoom").checked;
       const saveAsDefault = $("chk-apply-save-default").checked;
       closeApplyAllModal();
       beginSync("Applying style to all photos…");
@@ -1106,6 +1251,7 @@
           body: JSON.stringify({
             style: img.settings,
             include_tone: includeTone,
+            include_zoom: includeZoom,
             save_as_default: saveAsDefault,
           }),
         });

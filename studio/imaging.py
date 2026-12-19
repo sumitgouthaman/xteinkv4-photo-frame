@@ -50,9 +50,10 @@ MOUNT_ORIENTATIONS: tuple[str, ...] = (
     "landscape",
     "landscape-inverted",
 )
-FIT_MODES: tuple[str, ...] = ("cover", "contain")
 BACKGROUNDS: tuple[str, ...] = ("white", "black")
 IMAGE_ROTATIONS: tuple[int, ...] = (0, 90, 180, 270)
+ZOOM_MIN = -1.0
+ZOOM_MAX = 3.0
 
 SUPPORTED_EXTENSIONS: set[str] = {
     ".jpg",
@@ -81,7 +82,14 @@ TONE_FIELDS: tuple[str, ...] = (
 STYLE_FIELDS: tuple[str, ...] = (
     "color_mode",
     "dither",
-    "fit",
+    "zoom",
+    "background",
+    *TONE_FIELDS,
+)
+
+BATCH_STYLE_NO_ZOOM_FIELDS: tuple[str, ...] = (
+    "color_mode",
+    "dither",
     "background",
     *TONE_FIELDS,
 )
@@ -172,7 +180,7 @@ DIFFUSION_KERNELS: dict[str, tuple[float, tuple[tuple[int, int, float], ...]]] =
 class ImageStyleDefaults:
     color_mode: str = "gray4"
     dither: str = "floyd-steinberg"
-    fit: str = "cover"
+    zoom: float = 0.0
     background: str = "white"
     auto_contrast: bool = True
     auto_contrast_cutoff: float = 1.0
@@ -188,10 +196,9 @@ class ImageStyleDefaults:
             raise ValueError(f"Invalid color_mode {self.color_mode!r}; choose from {COLOR_MODES}")
         if self.dither not in DITHER_MODES:
             raise ValueError(f"Invalid dither {self.dither!r}; choose from {DITHER_MODES}")
-        if self.fit not in FIT_MODES:
-            raise ValueError(f"Invalid fit {self.fit!r}; choose from {FIT_MODES}")
         if self.background not in BACKGROUNDS:
             raise ValueError(f"Invalid background {self.background!r}; choose from {BACKGROUNDS}")
+        zoom = max(ZOOM_MIN, min(ZOOM_MAX, float(self.zoom)))
         cutoff = max(0.0, min(44.9, float(self.auto_contrast_cutoff)))
         brightness = max(0.1, min(4.0, float(self.brightness)))
         contrast = max(0.1, min(4.0, float(self.contrast)))
@@ -201,7 +208,7 @@ class ImageStyleDefaults:
         return ImageStyleDefaults(
             color_mode=self.color_mode,
             dither=self.dither,
-            fit=self.fit,
+            zoom=round(zoom, 4),
             background=self.background,
             auto_contrast=bool(self.auto_contrast),
             auto_contrast_cutoff=round(cutoff, 3),
@@ -220,7 +227,6 @@ class ImageStyleDefaults:
 @dataclass(frozen=True)
 class PerImageSettings(ImageStyleDefaults):
     rotation: int = 0
-    zoom: float = 1.0
     pan_x: float = 0.5
     pan_y: float = 0.5
 
@@ -228,7 +234,7 @@ class PerImageSettings(ImageStyleDefaults):
         base = ImageStyleDefaults(
             color_mode=self.color_mode,
             dither=self.dither,
-            fit=self.fit,
+            zoom=self.zoom,
             background=self.background,
             auto_contrast=self.auto_contrast,
             auto_contrast_cutoff=self.auto_contrast_cutoff,
@@ -242,13 +248,11 @@ class PerImageSettings(ImageStyleDefaults):
         rot = int(self.rotation) % 360
         if rot not in IMAGE_ROTATIONS:
             raise ValueError(f"Invalid rotation {self.rotation!r}; choose from {IMAGE_ROTATIONS}")
-        zoom = max(1.0, min(4.0, float(self.zoom)))
         pan_x = max(0.0, min(1.0, float(self.pan_x)))
         pan_y = max(0.0, min(1.0, float(self.pan_y)))
         return PerImageSettings(
             **asdict(base),
             rotation=rot,
-            zoom=round(zoom, 4),
             pan_x=round(pan_x, 4),
             pan_y=round(pan_y, 4),
         )
@@ -268,7 +272,6 @@ class PerImageSettings(ImageStyleDefaults):
         payload = {
             "is_portrait": is_portrait,
             "rotation": self.rotation,
-            "fit": self.fit,
             "background": self.background,
             "zoom": self.zoom,
             "pan_x": self.pan_x,
@@ -286,7 +289,7 @@ class PerImageSettings(ImageStyleDefaults):
 
     @classmethod
     def from_style_defaults(cls, defaults: ImageStyleDefaults) -> "PerImageSettings":
-        return cls(**asdict(defaults), rotation=0, zoom=1.0, pan_x=0.5, pan_y=0.5).validate()
+        return cls(**asdict(defaults), rotation=0, pan_x=0.5, pan_y=0.5).validate()
 
 
 def logical_frame_size(mount_orientation: str) -> tuple[int, int]:
@@ -298,8 +301,30 @@ def logical_frame_size(mount_orientation: str) -> tuple[int, int]:
     return PANEL_NATIVE_WIDTH, PANEL_NATIVE_HEIGHT  # 800x480
 
 
+EXIF_ORIENTATION_TAG = 0x0112
+MAX_WORKING_SOURCE_SIDE = 3200
+_EXIF_SWAP_ORIENTATIONS = {5, 6, 7, 8}
+
+
+def probe_upright_dimensions(src_path: Path) -> tuple[int, int]:
+    """Read image dimensions and EXIF orientation from file headers without decoding pixels."""
+    if not HEIF_AVAILABLE and src_path.suffix.lower() in (".heic", ".heif"):
+        raise RuntimeError(
+            "Install pillow-heif (or run via 'uv run studio/app.py') to process HEIC/HEIF photos."
+        )
+    with Image.open(src_path) as raw:
+        w, h = raw.size
+        try:
+            orientation = raw.getexif().get(EXIF_ORIENTATION_TAG, 1)
+        except Exception:  # noqa: BLE001
+            orientation = 1
+    if orientation in _EXIF_SWAP_ORIENTATIONS:
+        return h, w
+    return w, h
+
+
 def load_normalized_source(src_path: Path) -> Image.Image:
-    """Open an image, apply EXIF orientation, and return an in-memory copy."""
+    """Open an image, apply EXIF orientation, cap working resolution, and return an in-memory copy."""
     if not HEIF_AVAILABLE and src_path.suffix.lower() in (".heic", ".heif"):
         raise RuntimeError(
             "Install pillow-heif (or run via 'uv run studio/app.py') to process HEIC/HEIF photos."
@@ -308,10 +333,14 @@ def load_normalized_source(src_path: Path) -> Image.Image:
         im = ImageOps.exif_transpose(raw)
         has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
         if has_alpha:
-            return im.convert("RGBA")
-        if im.mode == "L":
-            return im.copy()
-        return im.convert("RGB")
+            out = im.convert("RGBA")
+        elif im.mode == "L":
+            out = im.copy()
+        else:
+            out = im.convert("RGB")
+    if max(out.size) > MAX_WORKING_SOURCE_SIDE:
+        out.thumbnail((MAX_WORKING_SOURCE_SIDE, MAX_WORKING_SOURCE_SIDE), Image.Resampling.LANCZOS)
+    return out
 
 
 def apply_user_rotation(im: Image.Image, rotation_cw: int) -> Image.Image:
@@ -347,43 +376,70 @@ def prepare_upright_grayscale(
     else:
         img = im.convert("L")
 
-    if settings.fit == "cover":
-        src_w, src_h = img.size
-        zoom = max(1.0, min(4.0, settings.zoom))
-        eff_scale = max(target_w / src_w, target_h / src_h) * zoom
-        crop_w = min(float(src_w), target_w / eff_scale)
-        crop_h = min(float(src_h), target_h / eff_scale)
-        slack_x = max(0.0, src_w - crop_w)
-        slack_y = max(0.0, src_h - crop_h)
-        left = max(0.0, min(1.0, settings.pan_x)) * slack_x
-        top = max(0.0, min(1.0, settings.pan_y)) * slack_y
-        img = img.resize(
-            (target_w, target_h),
-            resample=Image.Resampling.LANCZOS,
-            box=(left, top, left + crop_w, top + crop_h),
-        )
+    src_w, src_h = img.size
+    contain_scale = min(target_w / src_w, target_h / src_h)
+    cover_scale = max(target_w / src_w, target_h / src_h)
+    zoom = max(ZOOM_MIN, min(ZOOM_MAX, float(settings.zoom)))
+    if zoom >= 0.0:
+        eff_scale = cover_scale * (1.0 + zoom)
     else:
-        contained = ImageOps.contain(img, (target_w, target_h), method=Image.Resampling.LANCZOS)
-        canvas = Image.new("L", (target_w, target_h), color=bg_val)
-        offset_x = (target_w - contained.width) // 2
-        offset_y = (target_h - contained.height) // 2
-        canvas.paste(contained, (offset_x, offset_y))
-        img = canvas
+        eff_scale = contain_scale + (1.0 + zoom) * (cover_scale - contain_scale)
 
+    scaled_w = src_w * eff_scale
+    if scaled_w >= target_w - 1e-6:
+        dst_x = 0
+        dst_w = target_w
+        crop_w = min(float(src_w), target_w / eff_scale)
+        slack_x = max(0.0, src_w - crop_w)
+        src_left = max(0.0, min(1.0, settings.pan_x)) * slack_x
+    else:
+        dst_w = max(1, min(target_w, int(round(scaled_w))))
+        dst_x = (target_w - dst_w) // 2
+        crop_w = float(src_w)
+        src_left = 0.0
+
+    scaled_h = src_h * eff_scale
+    if scaled_h >= target_h - 1e-6:
+        dst_y = 0
+        dst_h = target_h
+        crop_h = min(float(src_h), target_h / eff_scale)
+        slack_y = max(0.0, src_h - crop_h)
+        src_top = max(0.0, min(1.0, settings.pan_y)) * slack_y
+    else:
+        dst_h = max(1, min(target_h, int(round(scaled_h))))
+        dst_y = (target_h - dst_h) // 2
+        crop_h = float(src_h)
+        src_top = 0.0
+
+    region = img.resize(
+        (dst_w, dst_h),
+        resample=Image.Resampling.LANCZOS,
+        box=(src_left, src_top, src_left + crop_w, src_top + crop_h),
+    )
+
+    # Apply tone adjustments on the photo region BEFORE pasting onto letterbox bars
+    # so white/black bars stay pure and never skew auto-contrast histograms.
     if settings.auto_contrast:
-        img = ImageOps.autocontrast(img, cutoff=settings.auto_contrast_cutoff)
+        region = ImageOps.autocontrast(region, cutoff=settings.auto_contrast_cutoff)
     if settings.brightness != 1.0:
-        img = ImageEnhance.Brightness(img).enhance(settings.brightness)
+        region = ImageEnhance.Brightness(region).enhance(settings.brightness)
     if settings.contrast != 1.0:
-        img = ImageEnhance.Contrast(img).enhance(settings.contrast)
+        region = ImageEnhance.Contrast(region).enhance(settings.contrast)
     if settings.sharpen != 1.0:
-        img = ImageEnhance.Sharpness(img).enhance(settings.sharpen)
+        region = ImageEnhance.Sharpness(region).enhance(settings.sharpen)
     if settings.invert:
-        img = ImageOps.invert(img)
+        region = ImageOps.invert(region)
     if settings.gamma != 1.0:
         inv_gamma = 1.0 / settings.gamma
         gamma_lut = [min(255, max(0, int(round(((i / 255.0) ** inv_gamma) * 255.0)))) for i in range(256)]
-        img = img.point(gamma_lut)
+        region = region.point(gamma_lut)
+
+    if dst_w == target_w and dst_h == target_h:
+        img = region
+    else:
+        canvas = Image.new("L", (target_w, target_h), color=bg_val)
+        canvas.paste(region, (dst_x, dst_y))
+        img = canvas
 
     return img.tobytes(), target_w, target_h
 
@@ -610,7 +666,24 @@ def rotate_indices_to_panel_native(
     return im.tobytes()
 
 
-def write_1bit_bmp(path: Path, panel_indices: bytes) -> None:
+def bmp_file_to_upright_preview_png(bmp_path: Path, mount_orientation: str) -> bytes:
+    """Convert an already-synced 800x480 panel BMP back into an upright preview PNG (~2.5 ms)."""
+    with Image.open(bmp_path) as raw:
+        im = raw.convert("L")
+    if mount_orientation == "portrait":
+        im = im.transpose(Image.Transpose.ROTATE_270)
+    elif mount_orientation == "portrait-inverted":
+        im = im.transpose(Image.Transpose.ROTATE_90)
+    elif mount_orientation == "landscape-inverted":
+        im = im.transpose(Image.Transpose.ROTATE_180)
+    elif mount_orientation != "landscape":
+        raise ValueError(f"Invalid mount_orientation {mount_orientation!r}")
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", compress_level=1)
+    return buf.getvalue()
+
+
+def write_1bit_bmp(path: Path, panel_indices: bytes, *, tmp_suffix: str = ".bmp.tmp") -> int:
     """Write a standard 800x480 1-bit indexed BMP (0 = black, 1 = white, bottom-up)."""
     w, h = PANEL_NATIVE_WIDTH, PANEL_NATIVE_HEIGHT
     im1 = Image.frombytes("L", (w, h), panel_indices).point(_PREVIEW_LUT_BW, mode="1")
@@ -638,16 +711,17 @@ def write_1bit_bmp(path: Path, panel_indices: bytes) -> None:
         2,  # biClrImportant
     )
 
-    tmp_path = path.with_suffix(".bmp.tmp")
+    tmp_path = path.with_suffix(tmp_suffix)
     with open(tmp_path, "wb") as f:
         f.write(file_header)
         f.write(dib_header)
         f.write(palette)
         f.write(pixel_bytes)
     os.replace(tmp_path, path)
+    return bf_size
 
 
-def write_4gray_bmp(path: Path, panel_indices: bytes) -> None:
+def write_4gray_bmp(path: Path, panel_indices: bytes, *, tmp_suffix: str = ".bmp.tmp") -> int:
     """Write a standard 800x480 4-bit indexed BMP with 4 grayscale tones (0..3, bottom-up)."""
     w, h = PANEL_NATIVE_WIDTH, PANEL_NATIVE_HEIGHT
     # Pack two 4-bit pixels per byte (high nibble = even column, low nibble = odd column).
@@ -684,13 +758,14 @@ def write_4gray_bmp(path: Path, panel_indices: bytes) -> None:
         4,  # biClrImportant
     )
 
-    tmp_path = path.with_suffix(".bmp.tmp")
+    tmp_path = path.with_suffix(tmp_suffix)
     with open(tmp_path, "wb") as f:
         f.write(file_header)
         f.write(dib_header)
         f.write(palette)
         f.write(pixel_bytes)
     os.replace(tmp_path, path)
+    return bf_size
 
 
 def render_bmp_from_grayscale(
@@ -702,15 +777,17 @@ def render_bmp_from_grayscale(
     dither: str,
     dither_strength: float,
     mount_orientation: str,
-) -> bytes:
-    """Quantize upright grayscale bytes, rotate to panel-native 800x480, write BMP, return indices."""
+    *,
+    tmp_suffix: str = ".bmp.tmp",
+) -> tuple[bytes, int]:
+    """Quantize upright grayscale bytes, rotate to panel-native 800x480, write BMP, return (indices, bmp_bytes)."""
     indices = quantize_gray_bytes(gray_bytes, w, h, color_mode, dither, dither_strength)
     panel_indices = rotate_indices_to_panel_native(indices, w, h, mount_orientation)
     if color_mode == "bw":
-        write_1bit_bmp(dst_path, panel_indices)
+        bmp_bytes = write_1bit_bmp(dst_path, panel_indices, tmp_suffix=tmp_suffix)
     else:
-        write_4gray_bmp(dst_path, panel_indices)
-    return indices
+        bmp_bytes = write_4gray_bmp(dst_path, panel_indices, tmp_suffix=tmp_suffix)
+    return indices, bmp_bytes
 
 
 def render_bmp_file_worker(
@@ -718,12 +795,17 @@ def render_bmp_file_worker(
     dst_path: str,
     settings_dict: dict,
     mount_orientation: str,
-) -> None:
-    """Top-level picklable worker for batch BMP re-rendering across CPU cores."""
+) -> tuple[int, int, int]:
+    """Top-level picklable worker for batch BMP re-rendering across CPU cores.
+
+    Returns `(source_width, source_height, bmp_bytes)`.
+    """
     settings = PerImageSettings(**settings_dict).validate()
-    src_im = load_normalized_source(Path(src_path))
+    src_file = Path(src_path)
+    orig_w, orig_h = probe_upright_dimensions(src_file)
+    src_im = load_normalized_source(src_file)
     gray_bytes, w, h = prepare_upright_grayscale(src_im, settings, mount_orientation)
-    render_bmp_from_grayscale(
+    _, bmp_bytes = render_bmp_from_grayscale(
         gray_bytes,
         w,
         h,
@@ -733,3 +815,4 @@ def render_bmp_file_worker(
         settings.dither_strength,
         mount_orientation,
     )
+    return orig_w, orig_h, bmp_bytes

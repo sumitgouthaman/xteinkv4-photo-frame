@@ -22,6 +22,7 @@ except ImportError:
     import yaml
 
 from imaging import (
+    BATCH_STYLE_NO_ZOOM_FIELDS,
     HEIF_AVAILABLE,
     MOUNT_ORIENTATIONS,
     STYLE_FIELDS,
@@ -30,8 +31,10 @@ from imaging import (
     ImageStyleDefaults,
     PerImageSettings,
     apply_user_rotation,
+    bmp_file_to_upright_preview_png,
     load_normalized_source,
     prepare_upright_grayscale,
+    probe_upright_dimensions,
     render_bmp_file_worker,
     render_bmp_from_grayscale,
 )
@@ -217,6 +220,25 @@ def _filter_dict_fields(raw: dict[str, Any], allowed: tuple[str, ...] | set[str]
     return {k: v for k, v in raw.items() if k in allowed and v is not None}
 
 
+def migrate_legacy_framing_dict(raw: dict[str, Any]) -> dict[str, Any]:
+    """Convert legacy `{fit, zoom}` dicts to unified continuous `zoom` (-1.0..3.0)."""
+    d = dict(raw)
+    if "fit" in d and d["fit"] is not None:
+        fit_val = d.pop("fit")
+        z = d.get("zoom")
+        if fit_val == "contain":
+            if z is None or float(z) == 1.0:
+                d["zoom"] = -1.0
+        else:
+            if z is not None:
+                zf = float(z)
+                if zf >= 1.0:
+                    d["zoom"] = round(min(3.0, zf - 1.0), 4)
+            else:
+                d["zoom"] = 0.0
+    return d
+
+
 class StudioManager:
     """Manages SD card files, image caches, and immediate BMP reconciliation."""
 
@@ -238,6 +260,8 @@ class StudioManager:
         self.slideshow = SlideshowSettings()
         self._entries: dict[str, dict[str, Any]] = {}
         self._id_to_rel: dict[str, str] = {}
+        self._render_seq: dict[str, int] = {}
+        self._image_locks: dict[str, threading.Lock] = {}
 
     def get_executor(self) -> ProcessPoolExecutor | None:
         with self._lock:
@@ -267,6 +291,7 @@ class StudioManager:
         defaults_raw = raw.get("defaults", {})
         if not isinstance(defaults_raw, dict):
             defaults_raw = {}
+        defaults_raw = migrate_legacy_framing_dict(defaults_raw)
         valid_keys = set(ImageStyleDefaults.__dataclass_fields__.keys())
         try:
             defaults = ImageStyleDefaults(**_filter_dict_fields(defaults_raw, valid_keys)).validate()
@@ -315,9 +340,10 @@ class StudioManager:
     def _parse_settings(self, raw_settings: Any) -> PerImageSettings:
         if not isinstance(raw_settings, dict):
             return PerImageSettings.from_style_defaults(self.preferences.defaults)
+        migrated = migrate_legacy_framing_dict(raw_settings)
         valid_keys = set(PerImageSettings.__dataclass_fields__.keys())
         base = PerImageSettings.from_style_defaults(self.preferences.defaults).to_dict()
-        base.update(_filter_dict_fields(raw_settings, valid_keys))
+        base.update(_filter_dict_fields(migrated, valid_keys))
         try:
             return PerImageSettings(**base).validate()
         except (TypeError, ValueError):
@@ -356,8 +382,9 @@ class StudioManager:
 
         if override_settings:
             valid_keys = set(PerImageSettings.__dataclass_fields__.keys())
+            migrated_overrides = migrate_legacy_framing_dict(override_settings)
             merged = base_settings.to_dict()
-            merged.update(_filter_dict_fields(override_settings, valid_keys))
+            merged.update(_filter_dict_fields(migrated_overrides, valid_keys))
             effective = PerImageSettings(**merged).validate()
         else:
             effective = base_settings
@@ -405,11 +432,46 @@ class StudioManager:
             im.convert("RGB").save(buf, format="JPEG", quality=88)
         return buf.getvalue()
 
-    def _render_entry_now(self, rel_posix: str, out_name: str, settings: PerImageSettings) -> dict[str, Any]:
+    def get_saved_bmp_preview_png(self, image_id: str) -> bytes | None:
+        """Fast preview path: read already-synced 800x480 BMP and rotate upright outside the lock."""
+        with self._lock:
+            rel_posix = self._id_to_rel.get(image_id)
+            if rel_posix is None:
+                raise KeyError(f"Unknown image id: {image_id}")
+            entry = self._entries[rel_posix]
+            dst_path = self.processed_dir / entry["output"]
+            mount = self.preferences.mount_orientation
+        if not dst_path.is_file():
+            return None
+        try:
+            return bmp_file_to_upright_preview_png(dst_path, mount)
+        except OSError:
+            return None
+
+    def _compute_entry_metadata(
+        self,
+        rel_posix: str,
+        out_name: str,
+        settings: PerImageSettings,
+        mount: str,
+        *,
+        prev_size: int | None = None,
+        prev_mtime_ns: int | None = None,
+        prev_sha: str = "",
+        prev_w: int = 0,
+        prev_h: int = 0,
+        tmp_suffix: str = ".bmp.tmp",
+    ) -> dict[str, Any]:
+        """Decode (cached), frame, dither, and write BMP without holding self._lock."""
         src_path = self.images_dir / rel_posix
         dst_path = self.processed_dir / out_name
-        mount = self.preferences.mount_orientation
         src_im, size, mtime_ns = self._get_source_image(rel_posix, src_path)
+
+        if prev_w > 0 and prev_h > 0 and size == prev_size and mtime_ns == prev_mtime_ns:
+            orig_w, orig_h = prev_w, prev_h
+        else:
+            orig_w, orig_h = probe_upright_dimensions(src_path)
+
         gray_bytes, w, h = prepare_upright_grayscale(src_im, settings, mount)
 
         image_id = compute_image_id(rel_posix)
@@ -420,7 +482,7 @@ class StudioManager:
             while len(self._gray_cache) > MAX_GRAY_CACHE_ENTRIES:
                 self._gray_cache.popitem(last=False)
 
-        render_bmp_from_grayscale(
+        _, bmp_bytes = render_bmp_from_grayscale(
             gray_bytes,
             w,
             h,
@@ -429,22 +491,34 @@ class StudioManager:
             settings.dither,
             settings.dither_strength,
             mount,
+            tmp_suffix=tmp_suffix,
         )
-        sig = settings.render_signature(mount)
+        sha = prev_sha if (prev_sha and size == prev_size and mtime_ns == prev_mtime_ns) else _file_sha256(src_path)
         return {
             "output": out_name,
             "size": size,
             "mtime_ns": mtime_ns,
-            "sha256": _file_sha256(src_path),
-            "render_signature": sig,
+            "sha256": sha,
+            "source_width": orig_w,
+            "source_height": orig_h,
+            "bmp_bytes": bmp_bytes,
+            "render_signature": settings.render_signature(mount),
             "settings": settings.to_dict(),
         }
 
-    def _batch_render_jobs(self, jobs: list[tuple[str, str, PerImageSettings]]) -> dict[str, str]:
-        """Render multiple BMPs, using the process pool when beneficial. Returns errors by rel_posix."""
+    def _batch_render_jobs(
+        self,
+        jobs: list[tuple[str, str, PerImageSettings]],
+    ) -> tuple[dict[str, tuple[int, int, int]], dict[str, str]]:
+        """Render multiple BMPs in parallel when beneficial.
+
+        Returns `(results_by_rel_posix, errors_by_rel_posix)` where each result is
+        `(source_width, source_height, bmp_bytes)`.
+        """
         if not jobs:
-            return {}
+            return {}, {}
         mount = self.preferences.mount_orientation
+        results: dict[str, tuple[int, int, int]] = {}
         errors: dict[str, str] = {}
         pool = self.get_executor() if len(jobs) > 1 else None
         if pool is not None:
@@ -460,13 +534,13 @@ class StudioManager:
                 )
             for rel_posix, fut in futures:
                 try:
-                    fut.result()
+                    results[rel_posix] = fut.result()
                 except Exception as exc:  # noqa: BLE001
                     errors[rel_posix] = str(exc)
         else:
             for rel_posix, out_name, settings in jobs:
                 try:
-                    render_bmp_file_worker(
+                    results[rel_posix] = render_bmp_file_worker(
                         str(self.images_dir / rel_posix),
                         str(self.processed_dir / out_name),
                         settings.to_dict(),
@@ -474,7 +548,7 @@ class StudioManager:
                     )
                 except Exception as exc:  # noqa: BLE001
                     errors[rel_posix] = str(exc)
-        return errors
+        return results, errors
 
     def reconcile(self) -> dict[str, Any]:
         """Ensure SD card directories/configs exist, import new images, prune stale BMPs, and sync."""
@@ -546,11 +620,24 @@ class StudioManager:
 
                 if not needs_render:
                     skipped += 1
+                    src_w = int(prev.get("source_width", 0)) if prev else 0
+                    src_h = int(prev.get("source_height", 0)) if prev else 0
+                    if src_w <= 0 or src_h <= 0:
+                        try:
+                            src_w, src_h = probe_upright_dimensions(src)
+                        except Exception:  # noqa: BLE001
+                            src_w, src_h = 0, 0
+                    bmp_bytes = int(prev.get("bmp_bytes", 0)) if prev else 0
+                    if bmp_bytes <= 0 and dst.exists():
+                        bmp_bytes = dst.stat().st_size
                     new_entries[rel_posix] = {
                         "output": out_name,
                         "size": st.st_size,
                         "mtime_ns": st.st_mtime_ns,
                         "sha256": sha,
+                        "source_width": src_w,
+                        "source_height": src_h,
+                        "bmp_bytes": bmp_bytes,
                         "render_signature": sig,
                         "settings": settings.to_dict(),
                     }
@@ -563,18 +650,22 @@ class StudioManager:
                     jobs.append((rel_posix, out_name, settings))
                     job_meta[rel_posix] = (out_name, st.st_size, st.st_mtime_ns, sig)
 
-            errors = self._batch_render_jobs(jobs)
+            results, errors = self._batch_render_jobs(jobs)
             converted = 0
             for rel_posix, out_name, settings in jobs:
                 if rel_posix in errors:
                     continue
                 out_name, size, mtime_ns, sig = job_meta[rel_posix]
+                orig_w, orig_h, bmp_bytes = results[rel_posix]
                 src = self.images_dir / rel_posix
                 new_entries[rel_posix] = {
                     "output": out_name,
                     "size": size,
                     "mtime_ns": mtime_ns,
                     "sha256": _file_sha256(src),
+                    "source_width": orig_w,
+                    "source_height": orig_h,
+                    "bmp_bytes": bmp_bytes,
                     "render_signature": sig,
                     "settings": settings.to_dict(),
                 }
@@ -593,19 +684,30 @@ class StudioManager:
             }
 
     def serialize_image(self, rel_posix: str) -> dict[str, Any]:
+        """Serialize cached metadata without decoding source images."""
         entry = self._entries[rel_posix]
-        src_path = self.images_dir / rel_posix
-        dst_path = self.processed_dir / entry["output"]
         settings = self._parse_settings(entry.get("settings"))
         mount = self.preferences.mount_orientation
         sig = entry.get("render_signature") or settings.render_signature(mount)
-        width, height = 0, 0
-        try:
-            src_im, _, _ = self._get_source_image(rel_posix, src_path)
-            width, height = src_im.size
-        except Exception:  # noqa: BLE001
-            pass
-        bmp_bytes = dst_path.stat().st_size if dst_path.exists() else 0
+
+        width = int(entry.get("source_width", 0))
+        height = int(entry.get("source_height", 0))
+        if width <= 0 or height <= 0:
+            src_path = self.images_dir / rel_posix
+            try:
+                width, height = probe_upright_dimensions(src_path)
+                entry["source_width"] = width
+                entry["source_height"] = height
+            except Exception:  # noqa: BLE001
+                width, height = 0, 0
+
+        bmp_bytes = int(entry.get("bmp_bytes", 0))
+        if bmp_bytes <= 0:
+            dst_path = self.processed_dir / entry["output"]
+            if dst_path.exists():
+                bmp_bytes = dst_path.stat().st_size
+                entry["bmp_bytes"] = bmp_bytes
+
         return {
             "id": compute_image_id(rel_posix),
             "filename": Path(rel_posix).name,
@@ -640,9 +742,13 @@ class StudioManager:
     def add_uploaded_images(self, files: list[tuple[str, bytes]]) -> dict[str, Any]:
         added: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
+        staged: list[tuple[Path, str, str, PerImageSettings, str]] = []
+        mount = self.preferences.mount_orientation
+
         with self._lock:
             self.images_dir.mkdir(parents=True, exist_ok=True)
             self.processed_dir.mkdir(parents=True, exist_ok=True)
+            mount = self.preferences.mount_orientation
             used_names = {
                 str(e.get("output", "")).lower() for e in self._entries.values() if e.get("output")
             }
@@ -665,21 +771,39 @@ class StudioManager:
                     rel_posix = rel.as_posix()
                     out_name = make_output_filename(rel, used_names)
                     settings = PerImageSettings.from_style_defaults(self.preferences.defaults)
-                    try:
-                        entry = self._render_entry_now(rel_posix, out_name, settings)
-                    except Exception:
-                        dst_src.unlink(missing_ok=True)
-                        (self.processed_dir / out_name).unlink(missing_ok=True)
-                        raise
-
-                    self._entries[rel_posix] = entry
-                    self._id_to_rel[compute_image_id(rel_posix)] = rel_posix
-                    added.append(self.serialize_image(rel_posix))
+                    sha = hashlib.sha256(content).hexdigest()
+                    staged.append((dst_src, rel_posix, out_name, settings, sha))
                 except Exception as exc:  # noqa: BLE001
                     errors.append({"filename": Path(raw_name).name, "error": str(exc)})
 
-            if added:
-                self._save_per_image_entries()
+        if staged:
+            jobs = [(rel_posix, out_name, settings) for _, rel_posix, out_name, settings, _ in staged]
+            results, render_errors = self._batch_render_jobs(jobs)
+
+            with self._lock:
+                for dst_src, rel_posix, out_name, settings, sha in staged:
+                    if rel_posix in render_errors:
+                        dst_src.unlink(missing_ok=True)
+                        (self.processed_dir / out_name).unlink(missing_ok=True)
+                        errors.append({"filename": dst_src.name, "error": render_errors[rel_posix]})
+                        continue
+                    st = dst_src.stat()
+                    orig_w, orig_h, bmp_bytes = results[rel_posix]
+                    self._entries[rel_posix] = {
+                        "output": out_name,
+                        "size": st.st_size,
+                        "mtime_ns": st.st_mtime_ns,
+                        "sha256": sha,
+                        "source_width": orig_w,
+                        "source_height": orig_h,
+                        "bmp_bytes": bmp_bytes,
+                        "render_signature": settings.render_signature(mount),
+                        "settings": settings.to_dict(),
+                    }
+                    self._id_to_rel[compute_image_id(rel_posix)] = rel_posix
+                    added.append(self.serialize_image(rel_posix))
+                if added:
+                    self._save_per_image_entries()
 
         return {"added": added, "errors": errors, "state": self.get_state()}
 
@@ -692,7 +816,8 @@ class StudioManager:
             old_settings = self._parse_settings(entry.get("settings"))
             merged = old_settings.to_dict()
             valid_keys = set(PerImageSettings.__dataclass_fields__.keys())
-            filtered = _filter_dict_fields(patch, valid_keys)
+            migrated_patch = migrate_legacy_framing_dict(patch)
+            filtered = _filter_dict_fields(migrated_patch, valid_keys)
             merged.update(filtered)
 
             if (
@@ -705,10 +830,43 @@ class StudioManager:
                 merged["pan_y"] = 0.5
 
             new_settings = PerImageSettings(**merged).validate()
-            updated_entry = self._render_entry_now(rel_posix, entry["output"], new_settings)
-            self._entries[rel_posix] = updated_entry
-            self._save_per_image_entries()
-            return self.serialize_image(rel_posix)
+            seq = self._render_seq.get(rel_posix, 0) + 1
+            self._render_seq[rel_posix] = seq
+            img_lock = self._image_locks.setdefault(rel_posix, threading.Lock())
+            out_name = entry["output"]
+            mount = self.preferences.mount_orientation
+            prev_size = entry.get("size")
+            prev_mtime_ns = entry.get("mtime_ns")
+            prev_sha = entry.get("sha256", "")
+            prev_w = int(entry.get("source_width", 0))
+            prev_h = int(entry.get("source_height", 0))
+
+        with img_lock:
+            with self._lock:
+                if rel_posix not in self._entries:
+                    raise KeyError(f"Image deleted during update: {image_id}")
+                if self._render_seq.get(rel_posix) != seq:
+                    return self.serialize_image(rel_posix)
+
+            updated_entry = self._compute_entry_metadata(
+                rel_posix,
+                out_name,
+                new_settings,
+                mount,
+                prev_size=prev_size,
+                prev_mtime_ns=prev_mtime_ns,
+                prev_sha=prev_sha,
+                prev_w=prev_w,
+                prev_h=prev_h,
+                tmp_suffix=f".bmp.{seq}.tmp",
+            )
+
+            with self._lock:
+                if rel_posix not in self._entries:
+                    raise KeyError(f"Image deleted during update: {image_id}")
+                self._entries[rel_posix] = updated_entry
+                self._save_per_image_entries()
+                return self.serialize_image(rel_posix)
 
     def reset_image_tone(self, image_id: str) -> dict[str, Any]:
         builtin = ImageStyleDefaults()
@@ -720,15 +878,25 @@ class StudioManager:
         patch: dict[str, Any],
         *,
         include_tone: bool = True,
+        include_zoom: bool = False,
         save_as_default: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
-            allowed = set(STYLE_FIELDS if include_tone else ("color_mode", "dither", "fit", "background"))
-            filtered = _filter_dict_fields(patch, allowed)
+            migrated_patch = migrate_legacy_framing_dict(patch)
+            if include_tone and include_zoom:
+                allowed = set(STYLE_FIELDS)
+            elif include_tone:
+                allowed = set(BATCH_STYLE_NO_ZOOM_FIELDS)
+            elif include_zoom:
+                allowed = {"color_mode", "dither", "zoom", "background"}
+            else:
+                allowed = {"color_mode", "dither", "background"}
+            filtered = _filter_dict_fields(migrated_patch, allowed)
 
             if save_as_default:
                 cur_defaults = self.preferences.defaults.to_dict()
-                cur_defaults.update(_filter_dict_fields(patch, set(STYLE_FIELDS)))
+                def_allowed = set(STYLE_FIELDS if include_zoom else BATCH_STYLE_NO_ZOOM_FIELDS)
+                cur_defaults.update(_filter_dict_fields(migrated_patch, def_allowed))
                 self.preferences = StudioPreferences(
                     mount_orientation=self.preferences.mount_orientation,
                     defaults=ImageStyleDefaults(**cur_defaults).validate(),
@@ -747,11 +915,15 @@ class StudioManager:
                 if entry.get("render_signature") != sig or not dst.exists():
                     jobs.append((rel_posix, entry["output"], new_settings))
 
-            errors = self._batch_render_jobs(jobs)
+            results, errors = self._batch_render_jobs(jobs)
             for rel_posix, out_name, new_settings in jobs:
                 if rel_posix in errors:
                     continue
+                orig_w, orig_h, bmp_bytes = results[rel_posix]
                 entry = self._entries[rel_posix]
+                entry["source_width"] = orig_w
+                entry["source_height"] = orig_h
+                entry["bmp_bytes"] = bmp_bytes
                 entry["settings"] = new_settings.to_dict()
                 entry["render_signature"] = new_settings.render_signature(mount)
                 self._entries[rel_posix] = entry
@@ -765,6 +937,8 @@ class StudioManager:
             if rel_posix is None:
                 raise KeyError(f"Unknown image id: {image_id}")
             entry = self._entries.pop(rel_posix)
+            self._render_seq.pop(rel_posix, None)
+            self._image_locks.pop(rel_posix, None)
             src_path = self.images_dir / rel_posix
             dst_path = self.processed_dir / entry["output"]
 
@@ -796,7 +970,8 @@ class StudioManager:
             new_defaults = self.preferences.defaults
             if isinstance(patch.get("defaults"), dict):
                 merged_def = self.preferences.defaults.to_dict()
-                merged_def.update(_filter_dict_fields(patch["defaults"], set(STYLE_FIELDS)))
+                migrated_def = migrate_legacy_framing_dict(patch["defaults"])
+                merged_def.update(_filter_dict_fields(migrated_def, set(STYLE_FIELDS)))
                 new_defaults = ImageStyleDefaults(**merged_def).validate()
 
             self.preferences = StudioPreferences(
@@ -812,10 +987,14 @@ class StudioManager:
                 for rel_posix, entry in self._entries.items():
                     settings = self._parse_settings(entry.get("settings"))
                     jobs.append((rel_posix, entry["output"], settings))
-                errors = self._batch_render_jobs(jobs)
+                results, errors = self._batch_render_jobs(jobs)
                 for rel_posix, _, settings in jobs:
                     if rel_posix in errors:
                         continue
+                    orig_w, orig_h, bmp_bytes = results[rel_posix]
+                    self._entries[rel_posix]["source_width"] = orig_w
+                    self._entries[rel_posix]["source_height"] = orig_h
+                    self._entries[rel_posix]["bmp_bytes"] = bmp_bytes
                     self._entries[rel_posix]["render_signature"] = settings.render_signature(new_mount)
                     re_rendered += 1
                 self._save_per_image_entries()

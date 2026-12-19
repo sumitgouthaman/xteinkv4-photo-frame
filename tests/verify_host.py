@@ -220,25 +220,59 @@ def _run_studio_tests_in_process(sd_dir: Path) -> None:
         assert res_up2["added"][0]["filename"] == "99_upload_2.png"
         assert (proc / "99_upload_2.bmp").is_file()
 
-        # 5. Per-image rotation, cover zoom/pan, contain black bars, tone sliders & reset-tone
+        # 5. Per-image rotation, unified zoom (-1 Contain .. 0 Cover .. +3 Crop), zoomed letterbox pan, legacy migration & reset-tone
+        # Verify legacy framing dict migration helper
+        assert studio_state.migrate_legacy_framing_dict({"fit": "contain"})["zoom"] == -1.0
+        assert studio_state.migrate_legacy_framing_dict({"fit": "cover", "zoom": 1.6})["zoom"] == 0.6
+
+        # Test zoomed-in letterbox (-0.45) on a landscape photo (99_upload.png, 900x600 on 480x800 portrait mount)
+        lb_contain = _http_json(
+            base_url,
+            "PATCH",
+            f"/api/images/{up_id1}",
+            {"zoom": -1.0, "background": "black", "pan_x": 0.5, "pan_y": 0.5},
+        )
+        assert lb_contain["image"]["settings"]["zoom"] == -1.0
+        contain_bmp = (proc / "99_upload.bmp").read_bytes()
+
+        # Verify pure black letterbox bars stay pure black (0) even with invert=True!
+        _http_json(base_url, "PATCH", f"/api/images/{up_id1}", {"invert": True})
+        inv_lb_png = _http_bytes(base_url, f"/api/images/{up_id1}/preview")
+        with Image.open(io.BytesIO(inv_lb_png)).convert("L") as lim:
+            assert lim.getpixel((0, 0)) == 0, f"Expected pure black letterbox bar, got {lim.getpixel((0, 0))}"
+        _http_json(base_url, "PATCH", f"/api/images/{up_id1}", {"invert": False})
+
+        # Zoom in within letterbox range (-0.45) and confirm horizontal pan works
+        _http_json(
+            base_url,
+            "PATCH",
+            f"/api/images/{up_id1}",
+            {"zoom": -0.45, "background": "black", "pan_x": 0.1},
+        )
+        lb_pan_left = (proc / "99_upload.bmp").read_bytes()
+        assert lb_pan_left != contain_bmp, "Expected zoomed-in letterbox (-0.45) to differ from contain (-1.0)"
+        _http_json(
+            base_url,
+            "PATCH",
+            f"/api/images/{up_id1}",
+            {"zoom": -0.45, "background": "black", "pan_x": 0.9},
+        )
+        lb_pan_right = (proc / "99_upload.bmp").read_bytes()
+        assert lb_pan_left != lb_pan_right, "Expected horizontal panning to work in zoomed-in letterbox mode"
+
         p_bmp_before = (proc / "99_upload.bmp").read_bytes()
         _http_json(base_url, "PATCH", f"/api/images/{up_id1}", {"rotation": 90})
         assert (proc / "99_upload.bmp").read_bytes() != p_bmp_before
 
-        _http_json(
+        # Verify legacy API payload `{fit: "cover", zoom: 1.6}` migrates transparently to zoom=0.6
+        mig_res = _http_json(
             base_url,
             "PATCH",
             f"/api/images/{up_id1}",
             {"fit": "cover", "zoom": 1.6, "pan_x": 0.2, "pan_y": 0.8},
         )
+        assert mig_res["image"]["settings"]["zoom"] == 0.6
         zoomed_bmp = (proc / "99_upload.bmp").read_bytes()
-        _http_json(
-            base_url,
-            "PATCH",
-            f"/api/images/{up_id1}",
-            {"fit": "contain", "background": "black"},
-        )
-        contain_bmp = (proc / "99_upload.bmp").read_bytes()
         assert zoomed_bmp != contain_bmp
 
         _http_json(
@@ -334,12 +368,114 @@ def _run_studio_tests_in_process(sd_dir: Path) -> None:
         fastapi_app.state.manager.shutdown()
 
 
+def _run_studio_perf_regression_test(perf_sd: Path) -> None:
+    if str(STUDIO_DIR) not in sys.path:
+        sys.path.insert(0, str(STUDIO_DIR))
+
+    import socket
+    import time
+    import uvicorn
+    from PIL import Image
+    import app as studio_app
+    import imaging
+    import state as studio_state
+
+    imgs_dir = perf_sd / "images"
+    imgs_dir.mkdir(parents=True, exist_ok=True)
+    base_im = Image.new("RGB", (600, 900), (210, 210, 210))
+    buf = io.BytesIO()
+    base_im.save(buf, format="JPEG", quality=85)
+    jpg_bytes = buf.getvalue()
+    for i in range(55):
+        (imgs_dir / f"batch_{i:02d}.jpg").write_bytes(jpg_bytes)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    base_url = f"http://127.0.0.1:{port}"
+
+    fastapi_app = studio_app.create_app(perf_sd)
+    config = uvicorn.Config(fastapi_app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    try:
+        deadline = time.time() + 10.0
+        st = None
+        while time.time() < deadline:
+            try:
+                st = _http_json(base_url, "GET", "/api/state")
+                break
+            except Exception:
+                time.sleep(0.05)
+        assert st is not None and len(st["images"]) == 55
+
+        # Ensure get_state() never calls load_normalized_source() for 55 cached images.
+        orig_loader = studio_state.load_normalized_source
+        decode_calls = 0
+
+        def _counting_loader(path: Path):
+            nonlocal decode_calls
+            decode_calls += 1
+            return orig_loader(path)
+
+        studio_state.load_normalized_source = _counting_loader
+        try:
+            t0 = time.perf_counter()
+            st2 = _http_json(base_url, "GET", "/api/state")
+            dt_state_ms = (time.perf_counter() - t0) * 1000.0
+            assert len(st2["images"]) == 55
+            assert decode_calls == 0, f"get_state() decoded {decode_calls} source images!"
+            assert dt_state_ms < 200.0, f"get_state() took too long: {dt_state_ms:.1f} ms"
+
+            # Verify single-image PATCH only decodes at most the 1 edited image.
+            target = st2["images"][0]
+            t1 = time.perf_counter()
+            _http_json(base_url, "PATCH", f"/api/images/{target['id']}", {"brightness": 1.12})
+            dt_patch_ms = (time.perf_counter() - t1) * 1000.0
+            assert decode_calls <= 1, f"PATCH decoded {decode_calls} images instead of <=1!"
+
+            # Verify fast BMP->PNG preview path emits immutable cache header on ?v= and matches BMP dimensions.
+            sig = _http_json(base_url, "GET", "/api/state")["images"][0]["render_signature"]
+            t2 = time.perf_counter()
+            with urllib.request.urlopen(
+                f"{base_url}/api/images/{target['id']}/preview?v={sig}", timeout=10
+            ) as resp:
+                assert resp.status == 200
+                cc = resp.headers.get("Cache-Control", "")
+                assert "immutable" in cc, f"Expected immutable cache header, got {cc!r}"
+                png_fast = resp.read()
+            dt_prev_ms = (time.perf_counter() - t2) * 1000.0
+            assert decode_calls <= 1, f"Fast preview decoded source image ({decode_calls} total)!"
+            with Image.open(io.BytesIO(png_fast)) as pim:
+                assert pim.size == (480, 800), pim.size
+
+            # Verify direct BMP->PNG parity against quantize_gray_bytes preview.
+            bmp_path = perf_sd / "processed" / target["output_bmp"]
+            direct_check = imaging.bmp_file_to_upright_preview_png(bmp_path, "portrait")
+            assert Image.open(io.BytesIO(direct_check)).tobytes() == Image.open(io.BytesIO(png_fast)).tobytes()
+            print(
+                f"[PASS] 55-photo perf checks: get_state={dt_state_ms:.1f}ms, "
+                f"patch={dt_patch_ms:.1f}ms, fast_preview={dt_prev_ms:.1f}ms, decode_calls={decode_calls}"
+            )
+        finally:
+            studio_state.load_normalized_source = orig_loader
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        fastapi_app.state.manager.shutdown()
+
+
 def test_python_studio(tmp_root: Path) -> Path:
     print("=== [1/3] Testing studio/ image engine, state manager, and web API ===")
     sd_dir = tmp_root / "test_sd"
     sd_dir.mkdir(parents=True, exist_ok=True)
     _run_studio_tests_in_process(sd_dir)
-    print("[PASS] studio/ bootstrap, migration, pan/zoom, 2x9 previews, mount sync & API checks passed.\n")
+    perf_sd = tmp_root / "perf_sd"
+    perf_sd.mkdir(parents=True, exist_ok=True)
+    _run_studio_perf_regression_test(perf_sd)
+    print("[PASS] studio/ bootstrap, migration, pan/zoom, 2x9 previews, mount sync, perf & API checks passed.\n")
     return sd_dir
 
 
