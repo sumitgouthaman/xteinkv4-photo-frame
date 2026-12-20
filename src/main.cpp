@@ -23,10 +23,20 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#ifndef FIRMWARE_VERSION_RAW
+#define FIRMWARE_VERSION_RAW dev
+#endif
+#define X4_STR_HELPER(x) #x
+#define X4_STR(x) X4_STR_HELPER(x)
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION X4_STR(FIRMWARE_VERSION_RAW)
+#endif
 
 namespace {
 
@@ -35,6 +45,7 @@ constexpr const char* FRAME_CFG_PATH = "/frame.cfg";
 
 constexpr uint32_t DEFAULT_INTERVAL_SECONDS = 15 * 60;  // 15 minutes
 constexpr uint32_t POWER_OFF_HOLD_MS = 1400;
+constexpr uint32_t VERSION_BADGE_DISPLAY_MS = 3000;
 constexpr uint32_t RTC_STATE_MAGIC = 0x58345046u;  // 'X4PF'
 constexpr size_t MAX_TRACKED_IMAGES = 2048;
 
@@ -125,6 +136,43 @@ void configureBatteryLatchForSleep(const bool holdHigh) {
   freeink::PowerManager::deepSleep();
 }
 
+void drawVersionBadgeOnBuffer(uint8_t* plane) {
+  if (!plane) return;
+  freeink::ui::DisplayTarget ui(
+      plane,
+      static_cast<int16_t>(g_display.getDisplayWidth()),
+      static_cast<int16_t>(g_display.getDisplayHeight()),
+      static_cast<int16_t>(g_display.getDisplayWidthBytes()));
+
+  char label[48];
+  snprintf(label, sizeof(label), "FW %s", FIRMWARE_VERSION);
+
+  freeink::ui::TextStyle style;
+  style.align = freeink::ui::TextAlign::Center;
+  style.color = freeink::ui::Color::Black;
+  style.bold = true;
+  style.maxLines = 1;
+
+  const int16_t logicalW = ui.logicalWidth();
+  const int16_t logicalH = ui.logicalHeight();
+  const int16_t padX = 14;
+  const int16_t padY = 7;
+  const int16_t margin = 16;
+  const freeink::ui::Size textSize = ui.measureText(style.font, label, style);
+  const int16_t maxW = static_cast<int16_t>(logicalW - 2 * margin);
+  const int16_t boxW = std::min<int16_t>(maxW, static_cast<int16_t>(textSize.width + 2 * padX));
+  const int16_t boxH = static_cast<int16_t>(textSize.height + 2 * padY);
+  const int16_t boxX = static_cast<int16_t>(logicalW - margin - boxW);
+  const int16_t boxY = static_cast<int16_t>(logicalH - margin - boxH);
+
+  const freeink::ui::Rect pill{boxX, boxY, boxW, boxH};
+  ui.fill(pill, freeink::ui::Paint::solid(freeink::ui::Color::White), 8);
+  ui.stroke(pill, freeink::ui::Paint::solid(freeink::ui::Color::Black), 2, 8);
+  ui.text(freeink::ui::Rect{static_cast<int16_t>(boxX + padX / 2), static_cast<int16_t>(boxY + padY),
+                            static_cast<int16_t>(boxW - padX), textSize.height},
+          label, style);
+}
+
 void drawStatusNotice(const char* title, const char* subtitle, const char* footer = nullptr) {
   uint8_t* fb = g_display.getFrameBuffer();
   if (!fb) return;
@@ -161,14 +209,18 @@ void drawStatusNotice(const char* title, const char* subtitle, const char* foote
             subtitle, subStyle);
   }
 
-  if (footer) {
-    freeink::ui::TextStyle footStyle;
-    footStyle.align = freeink::ui::TextAlign::Center;
-    footStyle.color = freeink::ui::Color::DarkGray;
-    footStyle.maxLines = 1;
-    ui.text(freeink::ui::Rect{16, static_cast<int16_t>(h - 44), static_cast<int16_t>(w - 32), 28},
-            footer, footStyle);
+  char verFooter[48];
+  const char* footText = footer;
+  if (!footText) {
+    snprintf(verFooter, sizeof(verFooter), "FW %s", FIRMWARE_VERSION);
+    footText = verFooter;
   }
+  freeink::ui::TextStyle footStyle;
+  footStyle.align = freeink::ui::TextAlign::Center;
+  footStyle.color = freeink::ui::Color::DarkGray;
+  footStyle.maxLines = 1;
+  ui.text(freeink::ui::Rect{16, static_cast<int16_t>(h - 44), static_cast<int16_t>(w - 32), 28},
+          footText, footStyle);
 
   g_display.displayBuffer(freeink::FreeInkDisplay::HALF_REFRESH, /*turnOffScreen=*/true);
 }
@@ -262,7 +314,7 @@ uint8_t paletteLuminance(const uint8_t* bgra) {
 }
 
 bool render1BitBmp(FsFile& file, const uint32_t dataOffset, const bool topDown,
-                   const bool invertBits) {
+                   const bool invertBits, const bool showVersionBadge) {
   uint8_t* fb = g_display.getFrameBuffer();
   if (!fb) return false;
 
@@ -300,12 +352,16 @@ bool render1BitBmp(FsFile& file, const uint32_t dataOffset, const bool topDown,
     row = static_cast<uint16_t>(row + batch);
   }
 
+  if (showVersionBadge) {
+    drawVersionBadgeOnBuffer(fb);
+  }
+
   g_display.displayBuffer(freeink::FreeInkDisplay::HALF_REFRESH, /*turnOffScreen=*/true);
   return true;
 }
 
 bool render4GrayBmp(FsFile& file, const uint32_t dataOffset, const bool topDown,
-                    const uint8_t toneMap[16]) {
+                    const uint8_t toneMap[16], const bool showVersionBadge) {
   uint8_t* msbPlane = g_display.getFrameBuffer();
   if (!msbPlane) return false;
 
@@ -355,6 +411,12 @@ bool render4GrayBmp(FsFile& file, const uint32_t dataOffset, const bool topDown,
     }
   }
 
+  if (showVersionBadge) {
+    // Draw identically on both planes so white=(1,1) and black=(0,0) in Absolute 4-gray mode.
+    drawVersionBadgeOnBuffer(msbPlane);
+    drawVersionBadgeOnBuffer(lsbPlane);
+  }
+
   // `msbPlane` lives in `g_display.getFrameBuffer()`, doubling as the 1-bit B/W
   // conditioning frame on UltraChip panels or fallback panels.
   if (g_display.displayGrayscaleBase(freeink::GrayscaleMode::Absolute,
@@ -371,7 +433,7 @@ bool render4GrayBmp(FsFile& file, const uint32_t dataOffset, const bool topDown,
   return true;
 }
 
-bool renderBmpFromSd(const std::string& fullPath) {
+bool renderBmpFromSd(const std::string& fullPath, const bool showVersionBadge = false) {
   FsFile file = SdMan.open(fullPath.c_str(), O_RDONLY);
   if (!file) return false;
 
@@ -414,7 +476,7 @@ bool renderBmpFromSd(const std::string& fullPath) {
       // FreeInk framebuffer uses 0 = black, 1 = white. Invert if BMP entry 0 is brighter.
       invertBits = paletteLuminance(pal) > paletteLuminance(pal + 4);
     }
-    ok = render1BitBmp(file, dataOffset, topDown, invertBits);
+    ok = render1BitBmp(file, dataOffset, topDown, invertBits, showVersionBadge);
   } else if (bpp == 4) {
     uint8_t toneMap[16];
     for (uint8_t i = 0; i < 16; ++i) toneMap[i] = static_cast<uint8_t>(i < 4 ? i : 3);
@@ -429,7 +491,7 @@ bool renderBmpFromSd(const std::string& fullPath) {
         toneMap[i] = static_cast<uint8_t>((static_cast<uint16_t>(lum) * 3u + 127u) / 255u);
       }
     }
-    ok = render4GrayBmp(file, dataOffset, topDown, toneMap);
+    ok = render4GrayBmp(file, dataOffset, topDown, toneMap, showVersionBadge);
   }
 
   file.close();
@@ -443,6 +505,7 @@ void setup() {
 
   const esp_sleep_wakeup_cause_t wakeupCause = esp_sleep_get_wakeup_cause();
   const bool warmSlideshowWake = (g_rtc.magic == RTC_STATE_MAGIC);
+  const bool coldBoot = !warmSlideshowWake;
 
   // Detect X3 vs X4 on dual builds (no-op on single-device X4 build) and panel silicon batch.
   if (freeink::selectXteinkDevice()) {
@@ -516,11 +579,13 @@ void setup() {
 
   // Try the selected BMP (and scan forward if a corrupt/non-matching BMP is encountered).
   bool rendered = false;
+  std::string renderedPath;
   for (uint32_t attempt = 0; attempt < count; ++attempt) {
     const uint32_t idx = (chosenIndex + attempt) % count;
     std::string path = std::string(PROCESSED_DIR) + "/" + images[idx];
-    if (renderBmpFromSd(path)) {
+    if (renderBmpFromSd(path, /*showVersionBadge=*/coldBoot)) {
       g_rtc.currentIndex = idx;
+      renderedPath = path;
       rendered = true;
       break;
     }
@@ -530,6 +595,11 @@ void setup() {
     drawStatusNotice("Invalid Image Format",
                      "Re-sync /processed via: uv run studio/app.py <sd_path>");
     enterFullPowerOff();
+  }
+
+  if (coldBoot) {
+    delay(VERSION_BADGE_DISPLAY_MS);
+    renderBmpFromSd(renderedPath, /*showVersionBadge=*/false);
   }
 
   enterTimerSlideshowSleep(cfg.intervalSeconds);
