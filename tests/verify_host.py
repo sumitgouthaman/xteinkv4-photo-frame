@@ -804,24 +804,30 @@ int main(int argc, char** argv) {
   g_sdRootDir = argv[1];
   for (int i = 0; i < 64; ++i) g_mockPinLevel[i] = HIGH;
 
-  // 1) Cold boot: renders 1-bit BMP, holds GPIO13 HIGH, arms 15m timer + GPIO3 wake
+  // 1) Cold boot: shows version badge for 3s, redraws cleanly, holds GPIO13 HIGH, arms 15m timer + GPIO3 wake
+  unsigned long t0 = g_mockMillis;
   runOneBootCycle(ESP_SLEEP_WAKEUP_UNDEFINED);
+  assert((g_mockMillis - t0) >= 3000);
   assert(g_armedTimerUs == 900ULL * 1000000ULL);
   assert((g_armedGpioMask & (1ULL << 3)) != 0);
   assert(g_mockPinLevel[13] == HIGH && g_gpioHold[13]);
-  printf("[PASS] Cold boot -> 1-bit BMP rendered, GPIO13 held HIGH, 15m timer armed.\\n");
+  printf("[PASS] Cold boot -> 1-bit BMP rendered with >=3s version badge, GPIO13 held HIGH, 15m timer armed.\\n");
 
-  // 2) 15-minute RTC timer wakeup: renders 4-gray BMP & re-arms sleep
+  // 2) 15-minute RTC timer wakeup: renders 4-gray BMP immediately & re-arms sleep
+  unsigned long t1 = g_mockMillis;
   runOneBootCycle(ESP_SLEEP_WAKEUP_TIMER);
+  assert((g_mockMillis - t1) < 1000);
   assert(g_armedTimerUs == 900ULL * 1000000ULL);
   assert(g_mockPinLevel[13] == HIGH && g_gpioHold[13]);
-  printf("[PASS] 15m timer wake -> 4-gray BMP rendered & re-entered deep sleep.\\n");
+  printf("[PASS] 15m timer wake -> 4-gray BMP rendered without badge delay & re-entered deep sleep.\\n");
 
   // 3) Short power-button tap: skips immediately & resets timer
+  unsigned long t2 = g_mockMillis;
   runOneBootCycle(ESP_SLEEP_WAKEUP_GPIO);
+  assert((g_mockMillis - t2) < 1000);
   assert(g_armedTimerUs == 900ULL * 1000000ULL);
   assert(g_mockPinLevel[13] == HIGH);
-  printf("[PASS] Power-button tap -> immediate skip & timer reset.\\n");
+  printf("[PASS] Power-button tap -> immediate skip without badge delay & timer reset.\\n");
 
   // 4) Auto-off window hit: write auto_off_seconds=900 to /frame.cfg and trigger timer wakeup -> GPIO13 drops LOW (0 uA)!
   FILE* cfg = fopen((g_sdRootDir + "/frame.cfg").c_str(), "wb");
@@ -844,6 +850,7 @@ int main(int argc, char** argv) {
         "-std=gnu++2a",
         "-DARDUINO=1",
         "-DFREEINK_DEVICE_X4=1",
+        "-DFIRMWARE_VERSION_RAW=v0.9.9-test",
         "-DEINK_DISPLAY_SINGLE_BUFFER_MODE=1",
         "-DUSE_UTF8_LONG_NAMES=1",
         "-DUSE_SPI_ARRAY_TRANSFER=1",
