@@ -11,6 +11,7 @@
 //       - Hold Power button (~1.5 s) -> cut battery latch (0 uA full power-off).
 
 #include <Arduino.h>
+#include <BatteryMonitor.h>
 #include <BoardConfig.h>
 #include <EInkDisplay.h>
 #include <FreeInkUIDisplayTarget.h>
@@ -42,8 +43,11 @@ namespace {
 
 constexpr const char* PROCESSED_DIR = "/processed";
 constexpr const char* FRAME_CFG_PATH = "/frame.cfg";
+constexpr const char* STUDIO_PREFS_PATH = "/studio_preferences.yaml";
 
 constexpr uint32_t DEFAULT_INTERVAL_SECONDS = 15 * 60;  // 15 minutes
+constexpr uint8_t DEFAULT_LOW_BATTERY_PERCENT = 20;     // <= 20% shows corner battery badge
+constexpr uint16_t BATTERY_PERCENT_UNKNOWN = 0xFFFFu;
 constexpr uint32_t POWER_OFF_HOLD_MS = 1400;
 constexpr uint32_t VERSION_BADGE_DISPLAY_MS = 3000;
 constexpr uint32_t RTC_STATE_MAGIC = 0x58345046u;  // 'X4PF'
@@ -54,14 +58,32 @@ struct RtcSlideshowState {
   uint32_t currentIndex;
   uint32_t accumulatedSeconds;
   uint32_t rngState;
+  uint16_t lastBatteryPercent;
 };
 
-RTC_DATA_ATTR RtcSlideshowState g_rtc = {0, 0, 0, 0};
+RTC_DATA_ATTR RtcSlideshowState g_rtc = {0, 0, 0, 0, BATTERY_PERCENT_UNKNOWN};
 
 struct FrameConfig {
   uint32_t intervalSeconds = DEFAULT_INTERVAL_SECONDS;
   bool shuffle = false;
   uint32_t autoOffSeconds = 0;  // 0 = continuous 24/7
+  uint8_t lowBatteryPercent = DEFAULT_LOW_BATTERY_PERCENT;  // 0 = disable low-battery badge
+};
+
+struct BatterySnapshot {
+  bool valid = false;
+  uint8_t percent = 0;       // 0..100
+  uint16_t millivolts = 0;
+  bool charging = false;
+  bool externalPower = false;
+
+  bool isPluggedOrCharging() const { return charging || externalPower; }
+};
+
+enum class BadgeMode : uint8_t {
+  None,
+  StartupInfo,  // Cold boot (3 s): FW version + battery icon & percentage
+  LowBattery,   // Persistent when battery <= threshold: battery icon & percentage
 };
 
 // Pin arguments are legacy placeholders; FreeInkDisplay::begin() reads BoardConfig::ACTIVE.
@@ -93,6 +115,62 @@ bool isPowerButtonCurrentlyPressed() {
   return digitalRead(pin) == (activeHigh ? HIGH : LOW);
 }
 
+// Sample battery telemetry before SD/display bring-up so ADC-based boards
+// (original ESP32-C3 Xteink X4 on GPIO0) measure true rested cell voltage
+// rather than sag under SD or e-ink booster load. Fuel-gauge boards (X4 Classic
+// and X4 Pro with CellWise CW2017, X3 with BQ27220) report 1% SoC over I2C.
+BatterySnapshot sampleBatterySnapshot() {
+  BatteryMonitor monitor;
+  BatteryMonitor::Status st = monitor.readStatus();
+
+  if (!st.externalPowerKnown) {
+    bool extKnown = false;
+    const bool ext = monitor.isExternalPowerPresent(&extKnown);
+    if (extKnown) {
+      st.externalPowerKnown = true;
+      st.externalPower = ext;
+    }
+  }
+
+  const bool usesPlainAdc =
+      (BoardConfig::ACTIVE.batteryAdc >= 0) && (BoardConfig::ACTIVE.batteryGauge.gaugeAddr == 0);
+  if (usesPlainAdc && st.millivoltsKnown) {
+    uint16_t a = st.millivolts;
+    uint16_t b = monitor.readMillivolts();
+    const uint16_t c = monitor.readMillivolts();
+    if (a > b) std::swap(a, b);
+    const uint16_t medianMv = (c < a) ? a : ((c > b) ? b : c);
+    if (medianMv > 0) {
+      st.millivolts = medianMv;
+      const bool plugged = (st.chargingKnown && st.charging) ||
+                           (st.externalPowerKnown && st.externalPower);
+      const uint16_t history = plugged ? BATTERY_PERCENT_UNKNOWN : g_rtc.lastBatteryPercent;
+      st.percentage = BatteryMonitor::percentageFromMillivolts(medianMv, history);
+      st.percentageKnown = true;
+    }
+  }
+
+  BatterySnapshot snap;
+  if (st.supported && st.percentageKnown) {
+    snap.valid = true;
+    snap.percent = static_cast<uint8_t>(std::min<uint16_t>(100, st.percentage));
+    snap.millivolts = st.millivoltsKnown ? st.millivolts : 0;
+    snap.charging = st.chargingKnown && st.charging;
+    snap.externalPower = st.externalPowerKnown && st.externalPower;
+    if (!snap.isPluggedOrCharging()) {
+      g_rtc.lastBatteryPercent = snap.percent;
+    } else {
+      g_rtc.lastBatteryPercent = BATTERY_PERCENT_UNKNOWN;
+    }
+  }
+  return snap;
+}
+
+bool isBatteryLow(const BatterySnapshot& batt, const FrameConfig& cfg) {
+  return batt.valid && !batt.isPluggedOrCharging() && cfg.lowBatteryPercent > 0 &&
+         batt.percent <= cfg.lowBatteryPercent;
+}
+
 // Hold or release the board's battery MOSFET latch pins across deep sleep.
 //   holdHigh = true  -> keep battery rail alive so the ESP32 RTC timer can self-wake.
 //   holdHigh = false -> disconnect battery completely (~0 uA) until physical power press.
@@ -117,6 +195,7 @@ void configureBatteryLatchForSleep(const bool holdHigh) {
   // Clear magic so the next power-button boot starts cleanly as a fresh session.
   g_rtc.magic = 0;
   g_rtc.accumulatedSeconds = 0;
+  g_rtc.lastBatteryPercent = BATTERY_PERCENT_UNKNOWN;
 
   configureBatteryLatchForSleep(/*holdHigh=*/false);
   // On battery, dropping latch0 cuts VBAT immediately. If USB-C is plugged in,
@@ -136,44 +215,147 @@ void configureBatteryLatchForSleep(const bool holdHigh) {
   freeink::PowerManager::deepSleep();
 }
 
-void drawVersionBadgeOnBuffer(uint8_t* plane) {
-  if (!plane) return;
+// Draws a 31x16 crisp battery glyph (28x16 body + 3x8 right terminal nub) with
+// proportional charge fill and an embedded 5x8 lightning bolt when on USB/charging.
+void drawBatteryGlyph(freeink::ui::DisplayTarget& ui, const int16_t x, const int16_t y,
+                      const BatterySnapshot& batt) {
+  const freeink::ui::Paint black = freeink::ui::Paint::solid(freeink::ui::Color::Black);
+  const freeink::ui::Paint white = freeink::ui::Paint::solid(freeink::ui::Color::White);
+
+  const freeink::ui::Rect body{x, y, 28, 16};
+  ui.fill(body, white, 2);
+  ui.stroke(body, black, 2, 2);
+  ui.fill(freeink::ui::Rect{static_cast<int16_t>(x + 28), static_cast<int16_t>(y + 4), 3, 8},
+          black);
+
+  const freeink::ui::Rect cavity{static_cast<int16_t>(x + 3), static_cast<int16_t>(y + 3), 22, 10};
+  const uint8_t pct = std::min<uint8_t>(100, batt.percent);
+  int16_t fillW = static_cast<int16_t>((22 * static_cast<int32_t>(pct) + 50) / 100);
+  if (pct > 0 && fillW < 3) fillW = 3;
+
+  if (batt.isPluggedOrCharging()) {
+    if (fillW < 15) fillW = 15;
+    ui.fill(freeink::ui::Rect{cavity.x, cavity.y, fillW, cavity.height}, black);
+
+    static constexpr uint8_t BOLT_5X8[] = {
+        0x18,  // ...XX
+        0x30,  // ..XX.
+        0x60,  // .XX..
+        0xF8,  // XXXXX
+        0x30,  // ..XX.
+        0x60,  // .XX..
+        0xC0,  // XX...
+        0x80,  // X....
+    };
+    freeink::ui::BitmapRef boltMask;
+    boltMask.data = BOLT_5X8;
+    boltMask.width = 5;
+    boltMask.height = 8;
+    boltMask.format = freeink::ui::BitmapFormat::BW1;
+    ui.bitmap(freeink::ui::Rect{static_cast<int16_t>(cavity.x + (cavity.width - 5) / 2),
+                                static_cast<int16_t>(cavity.y + (cavity.height - 8) / 2), 5, 8},
+              boltMask, freeink::ui::BitmapMode::Center, white);
+  } else if (fillW > 0) {
+    ui.fill(freeink::ui::Rect{cavity.x, cavity.y, fillW, cavity.height}, black);
+  }
+}
+
+void drawCornerBadgeOnBuffer(uint8_t* plane, const BadgeMode mode, const BatterySnapshot& batt,
+                             const freeink::ui::Orientation orientation) {
+  if (!plane || mode == BadgeMode::None) return;
+  if (mode == BadgeMode::LowBattery && !batt.valid) return;
+
   freeink::ui::DisplayTarget ui(
       plane,
       static_cast<int16_t>(g_display.getDisplayWidth()),
       static_cast<int16_t>(g_display.getDisplayHeight()),
-      static_cast<int16_t>(g_display.getDisplayWidthBytes()));
+      static_cast<int16_t>(g_display.getDisplayWidthBytes()),
+      orientation);
 
-  char label[48];
-  snprintf(label, sizeof(label), "FW %s", FIRMWARE_VERSION);
+  freeink::ui::TextStyle leftStyle;
+  leftStyle.align = freeink::ui::TextAlign::Left;
+  leftStyle.color = freeink::ui::Color::Black;
+  leftStyle.bold = true;
+  leftStyle.maxLines = 1;
 
-  freeink::ui::TextStyle style;
-  style.align = freeink::ui::TextAlign::Center;
-  style.color = freeink::ui::Color::Black;
-  style.bold = true;
-  style.maxLines = 1;
+  constexpr int16_t ICON_W = 31;
+  constexpr int16_t ICON_H = 16;
+  constexpr int16_t ICON_TEXT_GAP = 7;
+  constexpr int16_t DIVIDER_GAP = 11;
+  constexpr int16_t DIVIDER_W = 2;
+  constexpr int16_t DIVIDER_H = 18;
+  constexpr int16_t PAD_X = 14;
+  constexpr int16_t PAD_Y = 7;
+  constexpr int16_t MARGIN = 16;
 
   const int16_t logicalW = ui.logicalWidth();
   const int16_t logicalH = ui.logicalHeight();
-  const int16_t padX = 14;
-  const int16_t padY = 7;
-  const int16_t margin = 16;
-  const freeink::ui::Size textSize = ui.measureText(style.font, label, style);
-  const int16_t maxW = static_cast<int16_t>(logicalW - 2 * margin);
-  const int16_t boxW = std::min<int16_t>(maxW, static_cast<int16_t>(textSize.width + 2 * padX));
-  const int16_t boxH = static_cast<int16_t>(textSize.height + 2 * padY);
-  const int16_t boxX = static_cast<int16_t>(logicalW - margin - boxW);
-  const int16_t boxY = static_cast<int16_t>(logicalH - margin - boxH);
+  const int16_t maxW = static_cast<int16_t>(logicalW - 2 * MARGIN);
+  const int16_t lineH = ui.lineHeight(leftStyle.font);
+
+  char fwLabel[48];
+  snprintf(fwLabel, sizeof(fwLabel), "FW %s", FIRMWARE_VERSION);
+  const freeink::ui::Size fwSize = ui.measureText(leftStyle.font, fwLabel, leftStyle);
+
+  char pctLabel[16];
+  snprintf(pctLabel, sizeof(pctLabel), "%u%%", static_cast<unsigned>(batt.percent));
+  const freeink::ui::Size pctSize = ui.measureText(leftStyle.font, pctLabel, leftStyle);
+
+  const bool includeFw = (mode == BadgeMode::StartupInfo);
+  const bool includeBatt = batt.valid;
+
+  const int16_t battClusterW =
+      includeBatt ? static_cast<int16_t>(ICON_W + ICON_TEXT_GAP + pctSize.width) : 0;
+  const int16_t sepTotalW =
+      (includeFw && includeBatt) ? static_cast<int16_t>(2 * DIVIDER_GAP + DIVIDER_W) : 0;
+
+  int16_t fwDrawW = 0;
+  if (includeFw) {
+    const int16_t availFwW = std::max<int16_t>(
+        48, static_cast<int16_t>(maxW - 2 * PAD_X - sepTotalW - battClusterW));
+    fwDrawW = std::min<int16_t>(fwSize.width, availFwW);
+  }
+
+  const int16_t contentW = static_cast<int16_t>(fwDrawW + sepTotalW + battClusterW);
+  const int16_t boxW = std::min<int16_t>(maxW, static_cast<int16_t>(contentW + 2 * PAD_X));
+  const int16_t boxH = static_cast<int16_t>(lineH + 2 * PAD_Y);
+  const int16_t boxX = static_cast<int16_t>(logicalW - MARGIN - boxW);
+  const int16_t boxY = static_cast<int16_t>(logicalH - MARGIN - boxH);
 
   const freeink::ui::Rect pill{boxX, boxY, boxW, boxH};
   ui.fill(pill, freeink::ui::Paint::solid(freeink::ui::Color::White), 8);
   ui.stroke(pill, freeink::ui::Paint::solid(freeink::ui::Color::Black), 2, 8);
-  ui.text(freeink::ui::Rect{static_cast<int16_t>(boxX + padX / 2), static_cast<int16_t>(boxY + padY),
-                            static_cast<int16_t>(boxW - padX), textSize.height},
-          label, style);
+
+  int16_t curX = static_cast<int16_t>(boxX + PAD_X);
+  const int16_t textY = static_cast<int16_t>(boxY + PAD_Y);
+
+  if (includeFw) {
+    ui.text(freeink::ui::Rect{curX, textY, static_cast<int16_t>(fwDrawW + 2), lineH},
+            fwLabel, leftStyle);
+    curX = static_cast<int16_t>(curX + fwDrawW);
+  }
+
+  if (includeFw && includeBatt) {
+    curX = static_cast<int16_t>(curX + DIVIDER_GAP);
+    const int16_t divY = static_cast<int16_t>(boxY + (boxH - DIVIDER_H) / 2);
+    ui.fill(freeink::ui::Rect{curX, divY, DIVIDER_W, DIVIDER_H},
+            freeink::ui::Paint::solid(freeink::ui::Color::Black));
+    curX = static_cast<int16_t>(curX + DIVIDER_W + DIVIDER_GAP);
+  }
+
+  if (includeBatt) {
+    const int16_t iconY = static_cast<int16_t>(boxY + (boxH - ICON_H) / 2);
+    drawBatteryGlyph(ui, curX, iconY, batt);
+    curX = static_cast<int16_t>(curX + ICON_W + ICON_TEXT_GAP);
+    ui.text(freeink::ui::Rect{curX, textY, static_cast<int16_t>(pctSize.width + 2), lineH},
+            pctLabel, leftStyle);
+  }
 }
 
-void drawStatusNotice(const char* title, const char* subtitle, const char* footer = nullptr) {
+void drawStatusNotice(const char* title, const char* subtitle,
+                      const BatterySnapshot& batt = BatterySnapshot{},
+                      const freeink::ui::Orientation orientation = freeink::ui::Orientation::Portrait,
+                      const char* footer = nullptr) {
   uint8_t* fb = g_display.getFrameBuffer();
   if (!fb) return;
   g_display.clearScreen(0xFF);
@@ -182,7 +364,8 @@ void drawStatusNotice(const char* title, const char* subtitle, const char* foote
       fb,
       static_cast<int16_t>(g_display.getDisplayWidth()),
       static_cast<int16_t>(g_display.getDisplayHeight()),
-      static_cast<int16_t>(g_display.getDisplayWidthBytes()));
+      static_cast<int16_t>(g_display.getDisplayWidthBytes()),
+      orientation);
 
   const int16_t w = ui.logicalWidth();
   const int16_t h = ui.logicalHeight();
@@ -209,10 +392,15 @@ void drawStatusNotice(const char* title, const char* subtitle, const char* foote
             subtitle, subStyle);
   }
 
-  char verFooter[48];
+  char verFooter[64];
   const char* footText = footer;
   if (!footText) {
-    snprintf(verFooter, sizeof(verFooter), "FW %s", FIRMWARE_VERSION);
+    if (batt.valid) {
+      snprintf(verFooter, sizeof(verFooter), "FW %s  |  Battery %u%%",
+               FIRMWARE_VERSION, static_cast<unsigned>(batt.percent));
+    } else {
+      snprintf(verFooter, sizeof(verFooter), "FW %s", FIRMWARE_VERSION);
+    }
     footText = verFooter;
   }
   freeink::ui::TextStyle footStyle;
@@ -235,6 +423,8 @@ FrameConfig loadFrameConfig() {
   while (line && *line) {
     char* next = strchr(line, '\n');
     if (next) *next++ = '\0';
+    char* cr = strchr(line, '\r');
+    if (cr) *cr = '\0';
     char* eq = strchr(line, '=');
     if (eq) {
       *eq = '\0';
@@ -252,11 +442,40 @@ FrameConfig loadFrameConfig() {
         if (parsed >= 0) {
           cfg.autoOffSeconds = static_cast<uint32_t>(parsed);
         }
+      } else if (strcmp(key, "low_battery_percent") == 0) {
+        const long parsed = strtol(val, nullptr, 10);
+        if (parsed >= 0 && parsed <= 100) {
+          cfg.lowBatteryPercent = static_cast<uint8_t>(parsed);
+        }
       }
     }
     line = next;
   }
   return cfg;
+}
+
+// Match Studio's `mount_orientation` from `/studio_preferences.yaml` so corner
+// badges and status notices always render upright in the viewer's orientation.
+freeink::ui::Orientation loadUiOrientation() {
+  char buf[384];
+  const size_t n = SdMan.readFileToBuffer(STUDIO_PREFS_PATH, buf, sizeof(buf));
+  if (n == 0) return freeink::ui::Orientation::Portrait;
+
+  const char* pos = strstr(buf, "mount_orientation:");
+  if (!pos) return freeink::ui::Orientation::Portrait;
+  pos += strlen("mount_orientation:");
+  while (*pos == ' ' || *pos == '\t' || *pos == '"' || *pos == '\'') ++pos;
+
+  if (strncmp(pos, "portrait-inverted", 17) == 0) {
+    return freeink::ui::Orientation::PortraitInverted;
+  }
+  if (strncmp(pos, "landscape-inverted", 18) == 0) {
+    return freeink::ui::Orientation::LandscapeClockwise;
+  }
+  if (strncmp(pos, "landscape", 9) == 0) {
+    return freeink::ui::Orientation::LandscapeCounterClockwise;
+  }
+  return freeink::ui::Orientation::Portrait;
 }
 
 bool hasBmpExtension(const char* name) {
@@ -314,7 +533,8 @@ uint8_t paletteLuminance(const uint8_t* bgra) {
 }
 
 bool render1BitBmp(FsFile& file, const uint32_t dataOffset, const bool topDown,
-                   const bool invertBits, const bool showVersionBadge) {
+                   const bool invertBits, const BadgeMode badgeMode,
+                   const BatterySnapshot& batt, const freeink::ui::Orientation orientation) {
   uint8_t* fb = g_display.getFrameBuffer();
   if (!fb) return false;
 
@@ -352,8 +572,8 @@ bool render1BitBmp(FsFile& file, const uint32_t dataOffset, const bool topDown,
     row = static_cast<uint16_t>(row + batch);
   }
 
-  if (showVersionBadge) {
-    drawVersionBadgeOnBuffer(fb);
+  if (badgeMode != BadgeMode::None) {
+    drawCornerBadgeOnBuffer(fb, badgeMode, batt, orientation);
   }
 
   g_display.displayBuffer(freeink::FreeInkDisplay::HALF_REFRESH, /*turnOffScreen=*/true);
@@ -361,7 +581,8 @@ bool render1BitBmp(FsFile& file, const uint32_t dataOffset, const bool topDown,
 }
 
 bool render4GrayBmp(FsFile& file, const uint32_t dataOffset, const bool topDown,
-                    const uint8_t toneMap[16], const bool showVersionBadge) {
+                    const uint8_t toneMap[16], const BadgeMode badgeMode,
+                    const BatterySnapshot& batt, const freeink::ui::Orientation orientation) {
   uint8_t* msbPlane = g_display.getFrameBuffer();
   if (!msbPlane) return false;
 
@@ -411,10 +632,10 @@ bool render4GrayBmp(FsFile& file, const uint32_t dataOffset, const bool topDown,
     }
   }
 
-  if (showVersionBadge) {
+  if (badgeMode != BadgeMode::None) {
     // Draw identically on both planes so white=(1,1) and black=(0,0) in Absolute 4-gray mode.
-    drawVersionBadgeOnBuffer(msbPlane);
-    drawVersionBadgeOnBuffer(lsbPlane);
+    drawCornerBadgeOnBuffer(msbPlane, badgeMode, batt, orientation);
+    drawCornerBadgeOnBuffer(lsbPlane, badgeMode, batt, orientation);
   }
 
   // `msbPlane` lives in `g_display.getFrameBuffer()`, doubling as the 1-bit B/W
@@ -433,7 +654,9 @@ bool render4GrayBmp(FsFile& file, const uint32_t dataOffset, const bool topDown,
   return true;
 }
 
-bool renderBmpFromSd(const std::string& fullPath, const bool showVersionBadge = false) {
+bool renderBmpFromSd(const std::string& fullPath, const BadgeMode badgeMode = BadgeMode::None,
+                     const BatterySnapshot& batt = BatterySnapshot{},
+                     const freeink::ui::Orientation orientation = freeink::ui::Orientation::Portrait) {
   FsFile file = SdMan.open(fullPath.c_str(), O_RDONLY);
   if (!file) return false;
 
@@ -476,7 +699,7 @@ bool renderBmpFromSd(const std::string& fullPath, const bool showVersionBadge = 
       // FreeInk framebuffer uses 0 = black, 1 = white. Invert if BMP entry 0 is brighter.
       invertBits = paletteLuminance(pal) > paletteLuminance(pal + 4);
     }
-    ok = render1BitBmp(file, dataOffset, topDown, invertBits, showVersionBadge);
+    ok = render1BitBmp(file, dataOffset, topDown, invertBits, badgeMode, batt, orientation);
   } else if (bpp == 4) {
     uint8_t toneMap[16];
     for (uint8_t i = 0; i < 16; ++i) toneMap[i] = static_cast<uint8_t>(i < 4 ? i : 3);
@@ -491,7 +714,7 @@ bool renderBmpFromSd(const std::string& fullPath, const bool showVersionBadge = 
         toneMap[i] = static_cast<uint8_t>((static_cast<uint16_t>(lum) * 3u + 127u) / 255u);
       }
     }
-    ok = render4GrayBmp(file, dataOffset, topDown, toneMap, showVersionBadge);
+    ok = render4GrayBmp(file, dataOffset, topDown, toneMap, badgeMode, batt, orientation);
   }
 
   file.close();
@@ -513,6 +736,17 @@ void setup() {
   }
   freeink::applyXteinkDisplayController();
 
+  if (!warmSlideshowWake) {
+    g_rtc.magic = RTC_STATE_MAGIC;
+    g_rtc.currentIndex = 0;
+    g_rtc.accumulatedSeconds = 0;
+    g_rtc.rngState = esp_random();
+    g_rtc.lastBatteryPercent = BATTERY_PERCENT_UNKNOWN;
+  }
+
+  // Sample battery immediately while cell is rested (before SD/display load).
+  const BatterySnapshot battery = sampleBatterySnapshot();
+
   // If the frame was already running in deep sleep and the user pressed Power:
   //   - Hold >= 1.4 s -> cut battery latch (0 uA power-off).
   //   - Short tap     -> immediately advance to next image.
@@ -520,10 +754,14 @@ void setup() {
     const uint32_t pressStart = millis();
     while (isPowerButtonCurrentlyPressed()) {
       if (millis() - pressStart >= POWER_OFF_HOLD_MS) {
+        const bool sdForPrefs = SdMan.begin();
+        const freeink::ui::Orientation offOrientation =
+            sdForPrefs ? loadUiOrientation() : freeink::ui::Orientation::Portrait;
         g_display.begin();
         // We don't have the previous image in DRAM after deep sleep, so draw a
         // clean minimalist sleeping card before cutting power to 0 uA.
-        drawStatusNotice("Photo Frame Off", "Press power button to resume slideshow.");
+        drawStatusNotice("Photo Frame Off", "Press power button to resume slideshow.",
+                         battery, offOrientation);
         enterFullPowerOff();
       }
       delay(25);
@@ -532,22 +770,18 @@ void setup() {
     g_rtc.accumulatedSeconds = 0;
   }
 
-  if (!warmSlideshowWake) {
-    g_rtc.magic = RTC_STATE_MAGIC;
-    g_rtc.currentIndex = 0;
-    g_rtc.accumulatedSeconds = 0;
-    g_rtc.rngState = esp_random();
-  }
-
   const bool sdReady = SdMan.begin();
   g_display.begin();
 
   if (!sdReady) {
-    drawStatusNotice("SD Card Not Found", "Insert FAT32/exFAT microSD card and press Power.");
+    drawStatusNotice("SD Card Not Found", "Insert FAT32/exFAT microSD card and press Power.",
+                     battery);
     enterFullPowerOff();
   }
 
   const FrameConfig cfg = loadFrameConfig();
+  const freeink::ui::Orientation uiOrientation = loadUiOrientation();
+  const bool lowBattery = isBatteryLow(battery, cfg);
 
   if (warmSlideshowWake && wakeupCause == ESP_SLEEP_WAKEUP_TIMER) {
     g_rtc.accumulatedSeconds += cfg.intervalSeconds;
@@ -560,7 +794,8 @@ void setup() {
   const std::vector<std::string> images = listProcessedImages();
   if (images.empty()) {
     drawStatusNotice("No Processed Photos",
-                     "Add photos via: uv run studio/app.py <sd_path>");
+                     "Add photos via: uv run studio/app.py <sd_path>",
+                     battery, uiOrientation);
     enterFullPowerOff();
   }
 
@@ -577,13 +812,16 @@ void setup() {
     g_rtc.currentIndex = chosenIndex;
   }
 
+  const BadgeMode initialBadge =
+      coldBoot ? BadgeMode::StartupInfo : (lowBattery ? BadgeMode::LowBattery : BadgeMode::None);
+
   // Try the selected BMP (and scan forward if a corrupt/non-matching BMP is encountered).
   bool rendered = false;
   std::string renderedPath;
   for (uint32_t attempt = 0; attempt < count; ++attempt) {
     const uint32_t idx = (chosenIndex + attempt) % count;
     std::string path = std::string(PROCESSED_DIR) + "/" + images[idx];
-    if (renderBmpFromSd(path, /*showVersionBadge=*/coldBoot)) {
+    if (renderBmpFromSd(path, initialBadge, battery, uiOrientation)) {
       g_rtc.currentIndex = idx;
       renderedPath = path;
       rendered = true;
@@ -593,13 +831,15 @@ void setup() {
 
   if (!rendered) {
     drawStatusNotice("Invalid Image Format",
-                     "Re-sync /processed via: uv run studio/app.py <sd_path>");
+                     "Re-sync /processed via: uv run studio/app.py <sd_path>",
+                     battery, uiOrientation);
     enterFullPowerOff();
   }
 
   if (coldBoot) {
     delay(VERSION_BADGE_DISPLAY_MS);
-    renderBmpFromSd(renderedPath, /*showVersionBadge=*/false);
+    const BadgeMode postBootBadge = lowBattery ? BadgeMode::LowBattery : BadgeMode::None;
+    renderBmpFromSd(renderedPath, postBootBadge, battery, uiOrientation);
   }
 
   enterTimerSlideshowSleep(cfg.intervalSeconds);

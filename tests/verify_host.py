@@ -480,7 +480,7 @@ def test_python_studio(tmp_root: Path) -> Path:
 
 
 def test_cpp_firmware_host(tmp_root: Path, sdk_dir: Path, sd_dir: Path) -> None:
-    print("=== [2/2] Compiling & testing src/main.cpp with host C++20 ===")
+    print("=== [2/3] Compiling & testing src/main.cpp with host C++20 ===")
     root = tmp_root / "cpp_host"
     for d in ("src/driver", "src/bus", "src/lut", "include", "driver", "soc"):
         (root / d).mkdir(parents=True, exist_ok=True)
@@ -496,10 +496,33 @@ def test_cpp_firmware_host(tmp_root: Path, sdk_dir: Path, sd_dir: Path) -> None:
     shutil.copy2(disp_lib / "src/FreeInkDisplay.cpp", root / "src/FreeInkDisplay.cpp")
     for lut in (disp_lib / "src/lut").glob("*.h"):
         shutil.copy2(lut, root / "src/lut" / lut.name)
-    shutil.copy2(disp_lib / "test/host/pro_stubs/EpdBus.h", root / "src/bus/EpdBus.h")
+    epd_bus_src = (disp_lib / "test/host/pro_stubs/EpdBus.h").read_text(encoding="utf-8")
+    epd_bus_hooked = epd_bus_src.replace(
+        "#include <vector>\n",
+        "#include <vector>\nextern std::vector<std::vector<uint8_t>> g_capturedBwPlanes;\n",
+    ).replace(
+        "if (onRefreshWait) onRefreshWait();",
+        "for (auto it = writes.rbegin(); it != writes.rend(); ++it) {\n"
+        "      if (it->command == 0x24 && it->bytes.size() == 48000) {\n"
+        "        g_capturedBwPlanes.push_back(it->bytes);\n"
+        "        break;\n"
+        "      }\n"
+        "    }\n"
+        "    if (onRefreshWait) onRefreshWait();",
+    )
+    assert "g_capturedBwPlanes.push_back" in epd_bus_hooked
+    (root / "src/bus/EpdBus.h").write_text(epd_bus_hooked, encoding="utf-8")
     shutil.copy2(disp_lib / "test/host/pro_stubs/esp_heap_caps.h", root / "esp_heap_caps.h")
 
-    shutil.copy2(sdk_dir / "libs/hardware/BoardConfig/include/BoardConfig.h", root / "include/BoardConfig.h")
+    for hdr in ("BoardConfig.h", "I2cBusLock.h", "M5Pm1.h"):
+        shutil.copy2(sdk_dir / f"libs/hardware/BoardConfig/include/{hdr}", root / f"include/{hdr}")
+    shutil.copy2(sdk_dir / "libs/hardware/BatteryMonitor/include/BatteryMonitor.h", root / "include/BatteryMonitor.h")
+    shutil.copy2(sdk_dir / "libs/hardware/BatteryMonitor/src/BatteryMonitor.cpp", root / "src/BatteryMonitor.cpp")
+    shutil.copy2(sdk_dir / "libs/hardware/BatteryMonitor/test/host/stubs/Wire.h", root / "Wire.h")
+    shutil.copy2(
+        sdk_dir / "libs/hardware/BatteryMonitor/test/host/stubs/esp_idf_version.h",
+        root / "esp_idf_version.h",
+    )
     shutil.copy2(sdk_dir / "libs/hardware/PowerManager/include/PowerManager.h", root / "include/PowerManager.h")
     shutil.copy2(sdk_dir / "libs/hardware/PowerManager/src/PowerManager.cpp", root / "src/PowerManager.cpp")
     shutil.copy2(sdk_dir / "libs/hardware/XteinkDetect/include/XteinkDetect.h", root / "include/XteinkDetect.h")
@@ -529,12 +552,15 @@ def test_cpp_firmware_host(tmp_root: Path, sdk_dir: Path, sd_dir: Path) -> None:
 extern unsigned long g_mockMillis;
 extern int g_mockPinLevel[64];
 extern int g_mockPinMode[64];
+extern uint16_t g_mockAdcMillivolts[64];
 
 inline unsigned long millis() { return g_mockMillis; }
 inline void delay(unsigned long ms) { g_mockMillis += ms; }
+inline void delayMicroseconds(unsigned int) {}
 inline void pinMode(int pin, int mode) { if (pin >= 0 && pin < 64) g_mockPinMode[pin] = mode; }
 inline void digitalWrite(int pin, int val) { if (pin >= 0 && pin < 64) g_mockPinLevel[pin] = val; }
 inline int digitalRead(int pin) { return (pin >= 0 && pin < 64) ? g_mockPinLevel[pin] : HIGH; }
+inline uint16_t analogReadMilliVolts(int pin) { return (pin >= 0 && pin < 64) ? g_mockAdcMillivolts[pin] : 0; }
 inline uint32_t esp_random() { static uint32_t s = 0x12345678u; s = s * 1664525u + 1013904223u; return s; }
 
 struct MockSerial {
@@ -742,18 +768,24 @@ class SdFat : public FsVolume {};
 
 #include <cassert>
 #include <cstdio>
+#include <vector>
 
 unsigned long g_mockMillis = 100;
 int g_mockPinLevel[64];
 int g_mockPinMode[64];
+uint16_t g_mockAdcMillivolts[64];
 bool g_gpioHold[64];
 bool g_deepSleepHoldEn = false;
 esp_sleep_wakeup_cause_t g_wakeupCause = ESP_SLEEP_WAKEUP_UNDEFINED;
 uint64_t g_armedTimerUs = 0;
 uint64_t g_armedGpioMask = 0;
 std::string g_sdRootDir;
+std::vector<std::vector<uint8_t>> g_capturedBwPlanes;
 MockSerial Serial;
 SPIClass SPI;
+
+bool hostI2cWrite(uint8_t, const std::vector<uint8_t>&) { return false; }
+bool hostI2cRead(uint8_t, uint8_t, uint8_t*, size_t) { return false; }
 
 namespace freeink {
 bool selectXteinkDevice() { return false; }
@@ -785,6 +817,51 @@ size_t SDCardManager::readFileToBuffer(const char* path, char* buffer, size_t bu
 void setup();
 void loop();
 
+static std::vector<uint8_t> slicePanelRect(const std::vector<uint8_t>& plane,
+                                           int pyStart, int pyEnd,
+                                           int byteColStart, int byteColEnd) {
+  assert(plane.size() == 48000);
+  std::vector<uint8_t> out;
+  for (int py = pyStart; py < pyEnd; ++py) {
+    for (int bc = byteColStart; bc < byteColEnd; ++bc) {
+      out.push_back(plane[static_cast<size_t>(py * 100 + bc)]);
+    }
+  }
+  return out;
+}
+
+// Under Portrait orientation (logical 480x800 -> panel px = y, py = 479 - x):
+//   - Bottom-right logical badge (x in [335..464), y in [736..784)) -> py in [16..145), byteCol in [92..98)
+//   - Wider startup FW+battery badge extension (x in [175..325), y in [736..784)) -> py in [155..305), byteCol in [92..98)
+//   - Top-left untouched photo region (x in [0..120), y in [0..160)) -> py in [360..480), byteCol in [0..20)
+static std::vector<uint8_t> extractCompactCornerRegion(const std::vector<uint8_t>& plane) {
+  return slicePanelRect(plane, 16, 145, 92, 98);
+}
+static std::vector<uint8_t> extractWideStartupExtension(const std::vector<uint8_t>& plane) {
+  return slicePanelRect(plane, 155, 305, 92, 98);
+}
+static std::vector<uint8_t> extractTopLeftPhotoRegion(const std::vector<uint8_t>& plane) {
+  return slicePanelRect(plane, 360, 480, 0, 20);
+}
+
+static size_t countProcessedBmps(const std::string& sdRoot) {
+  FsVolume vol;
+  FsFile dir = vol.open("/processed", O_RDONLY);
+  assert(dir && dir.isDirectory());
+  size_t count = 0;
+  char name[128];
+  while (FsFile entry = dir.openNextFile()) {
+    const bool isDir = entry.isDirectory();
+    const size_t len = entry.getName(name, sizeof(name));
+    entry.close();
+    if (!isDir && len >= 5 && name[0] != '.' && strcmp(name + len - 4, ".bmp") == 0) {
+      ++count;
+    }
+  }
+  dir.close();
+  return count;
+}
+
 static void runOneBootCycle(esp_sleep_wakeup_cause_t cause) {
   g_armedTimerUs = 0;
   g_armedGpioMask = 0;
@@ -802,34 +879,78 @@ static void runOneBootCycle(esp_sleep_wakeup_cause_t cause) {
 int main(int argc, char** argv) {
   assert(argc == 2);
   g_sdRootDir = argv[1];
-  for (int i = 0; i < 64; ++i) g_mockPinLevel[i] = HIGH;
+  for (int i = 0; i < 64; ++i) {
+    g_mockPinLevel[i] = HIGH;
+    g_mockAdcMillivolts[i] = 0;
+  }
+  // X4 GPIO20 is active-HIGH USB VBUS detect; start unplugged (LOW) at 90% battery (4080 mV = 2 * 2040 mV on GPIO0).
+  g_mockPinLevel[20] = LOW;
+  g_mockAdcMillivolts[0] = 2040;
+  const size_t numBmps = countProcessedBmps(g_sdRootDir);
+  assert(numBmps >= 2);
 
-  // 1) Cold boot: shows version badge for 3s, redraws cleanly, holds GPIO13 HIGH, arms 15m timer + GPIO3 wake
+  // 1) Cold boot at 90%: shows FW + 90% battery badge for 3s, then redraws clean photo
+  g_capturedBwPlanes.clear();
   unsigned long t0 = g_mockMillis;
   runOneBootCycle(ESP_SLEEP_WAKEUP_UNDEFINED);
   assert((g_mockMillis - t0) >= 3000);
   assert(g_armedTimerUs == 900ULL * 1000000ULL);
   assert((g_armedGpioMask & (1ULL << 3)) != 0);
   assert(g_mockPinLevel[13] == HIGH && g_gpioHold[13]);
-  printf("[PASS] Cold boot -> 1-bit BMP rendered with >=3s version badge, GPIO13 held HIGH, 15m timer armed.\\n");
+  assert(g_capturedBwPlanes.size() == 2);
+  const auto coldStartupFrame = g_capturedBwPlanes[0];
+  const auto cleanImg0Frame = g_capturedBwPlanes[1];
+  assert(extractTopLeftPhotoRegion(coldStartupFrame) == extractTopLeftPhotoRegion(cleanImg0Frame));
+  assert(extractCompactCornerRegion(coldStartupFrame) != extractCompactCornerRegion(cleanImg0Frame));
+  assert(extractWideStartupExtension(coldStartupFrame) != extractWideStartupExtension(cleanImg0Frame));
+  printf("[PASS] Cold boot (90%%) -> rendered FW + battery startup badge for >=3s, then cleared cleanly.\\n");
 
-  // 2) 15-minute RTC timer wakeup: renders 4-gray BMP immediately & re-arms sleep
+  // 2) 15-minute RTC timer wakeup at 80% (3980 mV = 2 * 1990 mV): renders 4-gray BMP immediately & re-arms sleep
+  g_mockAdcMillivolts[0] = 1990;
+  g_capturedBwPlanes.clear();
   unsigned long t1 = g_mockMillis;
   runOneBootCycle(ESP_SLEEP_WAKEUP_TIMER);
   assert((g_mockMillis - t1) < 1000);
   assert(g_armedTimerUs == 900ULL * 1000000ULL);
   assert(g_mockPinLevel[13] == HIGH && g_gpioHold[13]);
-  printf("[PASS] 15m timer wake -> 4-gray BMP rendered without badge delay & re-entered deep sleep.\\n");
+  assert(!g_capturedBwPlanes.empty());
+  printf("[PASS] 15m timer wake (80%%) -> 4-gray BMP rendered without badge delay & re-entered deep sleep.\\n");
 
-  // 3) Short power-button tap: skips immediately & resets timer
+  // 3) Advance back to image 0 with low battery (20% = 3730 mV -> 1865 mV on GPIO0, USB unplugged):
+  //    must show compact persistent battery icon + 20% badge in corner without 3s startup delay!
+  for (size_t step = 2; step < numBmps; ++step) {
+    runOneBootCycle(ESP_SLEEP_WAKEUP_GPIO);
+  }
+  g_mockAdcMillivolts[0] = 1865;  // 3730 mV -> 20%
+  g_mockPinLevel[20] = LOW;       // On battery (USB unplugged)
+  g_capturedBwPlanes.clear();
   unsigned long t2 = g_mockMillis;
   runOneBootCycle(ESP_SLEEP_WAKEUP_GPIO);
   assert((g_mockMillis - t2) < 1000);
   assert(g_armedTimerUs == 900ULL * 1000000ULL);
   assert(g_mockPinLevel[13] == HIGH);
-  printf("[PASS] Power-button tap -> immediate skip without badge delay & timer reset.\\n");
+  assert(g_capturedBwPlanes.size() == 1);
+  const auto lowBattImg0Frame = g_capturedBwPlanes[0];
+  assert(extractTopLeftPhotoRegion(lowBattImg0Frame) == extractTopLeftPhotoRegion(cleanImg0Frame));
+  assert(extractCompactCornerRegion(lowBattImg0Frame) != extractCompactCornerRegion(cleanImg0Frame));
+  assert(extractWideStartupExtension(lowBattImg0Frame) == extractWideStartupExtension(cleanImg0Frame));
+  printf("[PASS] Low-battery wake (20%%) -> persistent compact battery icon + %% badge rendered in corner.\\n");
 
-  // 4) Auto-off window hit: write auto_off_seconds=900 to /frame.cfg and trigger timer wakeup -> GPIO13 drops LOW (0 uA)!
+  // 4) Plug in USB-C (GPIO20 HIGH) at the same 3730 mV voltage and cycle back to image 0:
+  //    low-battery warning badge must be suppressed while on external USB power!
+  g_mockPinLevel[20] = HIGH;
+  for (size_t step = 1; step < numBmps; ++step) {
+    runOneBootCycle(ESP_SLEEP_WAKEUP_GPIO);
+  }
+  g_capturedBwPlanes.clear();
+  runOneBootCycle(ESP_SLEEP_WAKEUP_GPIO);
+  assert(g_capturedBwPlanes.size() == 1);
+  const auto usbImg0Frame = g_capturedBwPlanes[0];
+  assert(extractCompactCornerRegion(usbImg0Frame) == extractCompactCornerRegion(cleanImg0Frame));
+  printf("[PASS] External USB power (GPIO20 HIGH) -> low-battery corner warning suppressed.\\n");
+
+  // 5) Auto-off window hit: write auto_off_seconds=900 to /frame.cfg and trigger timer wakeup -> GPIO13 drops LOW (0 uA)!
+  g_mockPinLevel[20] = LOW;
   FILE* cfg = fopen((g_sdRootDir + "/frame.cfg").c_str(), "wb");
   assert(cfg != nullptr);
   fputs("interval_seconds=900\\nshuffle=0\\nauto_off_seconds=900\\n", cfg);
@@ -840,16 +961,34 @@ int main(int argc, char** argv) {
   assert(g_mockPinLevel[13] == LOW && g_gpioHold[13]);
   printf("[PASS] Auto-off expiry -> GPIO13 battery latch dropped LOW (0 uA shutoff).\\n");
 
+  // 6) Cold boot after shutoff when battery is already low (10% = 3670 mV -> 1835 mV on GPIO0):
+  //    Pass 1 shows wide FW + 10% startup badge for 3s; Pass 2 keeps compact 10% low-battery badge!
+  cfg = fopen((g_sdRootDir + "/frame.cfg").c_str(), "wb");
+  assert(cfg != nullptr);
+  fputs("interval_seconds=900\\nshuffle=0\\nauto_off_seconds=0\\n", cfg);
+  fclose(cfg);
+  g_mockAdcMillivolts[0] = 1835;  // 3670 mV -> 10%
+  g_mockPinLevel[20] = LOW;
+  g_capturedBwPlanes.clear();
+  unsigned long t3 = g_mockMillis;
+  runOneBootCycle(ESP_SLEEP_WAKEUP_GPIO);
+  assert((g_mockMillis - t3) >= 3000);
+  assert(g_capturedBwPlanes.size() == 2);
+  assert(extractWideStartupExtension(g_capturedBwPlanes[0]) != extractWideStartupExtension(cleanImg0Frame));
+  assert(extractWideStartupExtension(g_capturedBwPlanes[1]) == extractWideStartupExtension(cleanImg0Frame));
+  assert(extractCompactCornerRegion(g_capturedBwPlanes[1]) != extractCompactCornerRegion(cleanImg0Frame));
+  assert(extractCompactCornerRegion(g_capturedBwPlanes[1]) != extractCompactCornerRegion(lowBattImg0Frame));
+  printf("[PASS] Cold boot while low (10%%) -> 3s FW+10%% startup badge followed by persistent 10%% corner badge.\\n");
+
   return 0;
 }
 """
     )
 
     cxx = os.environ.get("CXX", "g++")
-    common_flags = [
+    include_flags = [
         "-std=gnu++2a",
         "-DARDUINO=1",
-        "-DFREEINK_DEVICE_X4=1",
         "-DFIRMWARE_VERSION_RAW=v0.9.9-test",
         "-DEINK_DISPLAY_SINGLE_BUFFER_MODE=1",
         "-DUSE_UTF8_LONG_NAMES=1",
@@ -861,11 +1000,45 @@ int main(int argc, char** argv) {
         "-isystem",
         str(sdk_dir / "libs/ui/FreeInkUI/include"),
     ]
+    common_flags = ["-DFREEINK_DEVICE_X4=1", *include_flags]
     main_obj = root / "main.o"
     subprocess.run(
         [cxx, "-Wall", "-Wextra", "-Werror", *common_flags, "-c", str(FIRMWARE_MAIN), "-o", str(main_obj)],
         check=True,
     )
+    # Also verify clean -Wall -Wextra -Werror compile for ESP32-S3 CW2017 I2C fuel-gauge targets (X4 Classic / X4 Pro)
+    for s3_flag in ("-DFREEINK_DEVICE_X4CLASSIC=1", "-DFREEINK_DEVICE_X4PRO=1"):
+        subprocess.run(
+            [
+                cxx,
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                s3_flag,
+                *include_flags,
+                "-c",
+                str(FIRMWARE_MAIN),
+                "-o",
+                str(root / "main_s3_check.o"),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                cxx,
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                s3_flag,
+                *include_flags,
+                "-c",
+                str(root / "src/BatteryMonitor.cpp"),
+                "-o",
+                str(root / "batt_s3_check.o"),
+            ],
+            check=True,
+        )
+
     exe = root / "firmware_host_test"
     subprocess.run(
         [
@@ -873,6 +1046,7 @@ int main(int argc, char** argv) {
             *common_flags,
             str(main_obj),
             str(root / "src/HostHarness.cpp"),
+            str(root / "src/BatteryMonitor.cpp"),
             str(root / "src/PowerManager.cpp"),
             str(root / "src/FreeInkDisplay.cpp"),
             str(root / "src/driver/Ssd1677Driver.cpp"),
@@ -884,7 +1058,7 @@ int main(int argc, char** argv) {
         check=True,
     )
     subprocess.run([str(exe), str(sd_dir)], check=True)
-    print("[PASS] C++ firmware host compile & runtime simulation passed.\n")
+    print("[PASS] C++ firmware host compile (X4 C3 + X4 Classic/Pro S3) & runtime battery simulation passed.\n")
 
 
 def test_release_version_resolver() -> None:

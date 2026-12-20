@@ -60,11 +60,12 @@ uvx --from esptool esptool.py --chip esp32c3 read_flash 0x0 0x1000000 x4_backup.
 uvx --from platformio pio run -e xteink_x4 --target upload
 ```
 
-## 3. Physical Button Controls on the X4
+## 3. Physical Button Controls & Battery Indicators on the X4
 
-* **Turn ON (from 0 µA power-off):** Press the side **Power** button.
+* **Turn ON (from 0 µA power-off):** Press the side **Power** button. Cold boot briefly displays a bottom-right pill with the **firmware version and battery `%`** (`10%` steps via rested LiPo ADC divider on ESP32-C3 X4; `1%` steps via CW2017 fuel gauge on ESP32-S3 X4 Classic / X4 Pro) for 3 seconds before redrawing the clean photo.
 * **Skip to next photo immediately:** Short-tap the side **Power** button (also resets the 15-minute timer).
 * **Turn completely OFF (`0 µA` battery draw):** Hold the side **Power** button for ~1.5 seconds while running.
+* **Low-battery indicator:** When unplugged and battery drops to `≤ 20%` (customizable via optional `low_battery_percent=<0..100>` in `frame.cfg`, `0` to disable), a compact battery icon + `%` pill remains in the bottom-right corner across refreshes until recharged.
 
 ## 4. Running Host Tests
 
