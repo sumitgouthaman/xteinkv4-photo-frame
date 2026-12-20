@@ -67,6 +67,7 @@ struct FrameConfig {
   uint32_t intervalSeconds = DEFAULT_INTERVAL_SECONDS;
   bool shuffle = false;
   uint32_t autoOffSeconds = 0;  // 0 = continuous 24/7
+  bool disableAutoOffOnPower = true;  // true = skip auto-off while plugged into USB-C / charging
   uint8_t lowBatteryPercent = DEFAULT_LOW_BATTERY_PERCENT;  // 0 = disable low-battery badge
 };
 
@@ -151,12 +152,12 @@ BatterySnapshot sampleBatterySnapshot() {
   }
 
   BatterySnapshot snap;
+  snap.charging = st.chargingKnown && st.charging;
+  snap.externalPower = st.externalPowerKnown && st.externalPower;
   if (st.supported && st.percentageKnown) {
     snap.valid = true;
     snap.percent = static_cast<uint8_t>(std::min<uint16_t>(100, st.percentage));
     snap.millivolts = st.millivoltsKnown ? st.millivolts : 0;
-    snap.charging = st.chargingKnown && st.charging;
-    snap.externalPower = st.externalPowerKnown && st.externalPower;
     if (!snap.isPluggedOrCharging()) {
       g_rtc.lastBatteryPercent = snap.percent;
     } else {
@@ -413,9 +414,42 @@ void drawStatusNotice(const char* title, const char* subtitle,
   g_display.displayBuffer(freeink::FreeInkDisplay::HALF_REFRESH, /*turnOffScreen=*/true);
 }
 
+bool matchKeywordIgnoreCase(const char* val, const char* keyword) {
+  while (*keyword != '\0') {
+    if (std::tolower(static_cast<unsigned char>(*val)) !=
+        std::tolower(static_cast<unsigned char>(*keyword))) {
+      return false;
+    }
+    ++val;
+    ++keyword;
+  }
+  while (*val == ' ' || *val == '\t') ++val;
+  return *val == '\0';
+}
+
+bool parseConfigBool(const char* val, const bool fallback) {
+  if (!val) return fallback;
+  while (*val == ' ' || *val == '\t') ++val;
+  if (*val == '\0') return fallback;
+  if (matchKeywordIgnoreCase(val, "true") || matchKeywordIgnoreCase(val, "yes") ||
+      matchKeywordIgnoreCase(val, "on")) {
+    return true;
+  }
+  if (matchKeywordIgnoreCase(val, "false") || matchKeywordIgnoreCase(val, "no") ||
+      matchKeywordIgnoreCase(val, "off")) {
+    return false;
+  }
+  char* end = nullptr;
+  const long parsed = strtol(val, &end, 10);
+  if (end != val) {
+    return parsed != 0;
+  }
+  return fallback;
+}
+
 FrameConfig loadFrameConfig() {
   FrameConfig cfg;
-  char buf[256];
+  char buf[384];
   const size_t n = SdMan.readFileToBuffer(FRAME_CFG_PATH, buf, sizeof(buf));
   if (n == 0) return cfg;
 
@@ -436,12 +470,14 @@ FrameConfig loadFrameConfig() {
           cfg.intervalSeconds = static_cast<uint32_t>(parsed);
         }
       } else if (strcmp(key, "shuffle") == 0) {
-        cfg.shuffle = (atoi(val) != 0);
+        cfg.shuffle = parseConfigBool(val, false);
       } else if (strcmp(key, "auto_off_seconds") == 0) {
         const long parsed = strtol(val, nullptr, 10);
         if (parsed >= 0) {
           cfg.autoOffSeconds = static_cast<uint32_t>(parsed);
         }
+      } else if (strcmp(key, "disable_auto_off_on_power") == 0) {
+        cfg.disableAutoOffOnPower = parseConfigBool(val, true);
       } else if (strcmp(key, "low_battery_percent") == 0) {
         const long parsed = strtol(val, nullptr, 10);
         if (parsed >= 0 && parsed <= 100) {
@@ -783,7 +819,10 @@ void setup() {
   const freeink::ui::Orientation uiOrientation = loadUiOrientation();
   const bool lowBattery = isBatteryLow(battery, cfg);
 
-  if (warmSlideshowWake && wakeupCause == ESP_SLEEP_WAKEUP_TIMER) {
+  const bool suppressAutoOff = cfg.disableAutoOffOnPower && battery.isPluggedOrCharging();
+  if (suppressAutoOff) {
+    g_rtc.accumulatedSeconds = 0;
+  } else if (warmSlideshowWake && wakeupCause == ESP_SLEEP_WAKEUP_TIMER) {
     g_rtc.accumulatedSeconds += cfg.intervalSeconds;
     if (cfg.autoOffSeconds > 0 && g_rtc.accumulatedSeconds >= cfg.autoOffSeconds) {
       // Leave the last displayed photo untouched on the e-ink glass and cut battery power!

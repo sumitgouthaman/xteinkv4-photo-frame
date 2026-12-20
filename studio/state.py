@@ -50,11 +50,27 @@ MAX_GRAY_CACHE_ENTRIES = 32
 SOURCE_PREVIEW_MAX_SIDE = 1600
 
 
+def _parse_cfg_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+        return int(norm) != 0
+    return bool(val)
+
+
 @dataclass(frozen=True)
 class SlideshowSettings:
     interval_minutes: float = 15.0
     shuffle: bool = False
     auto_off_hours: float = 0.0
+    disable_auto_off_on_power: bool = True
 
     def validate(self) -> "SlideshowSettings":
         # Device enforces minimum 10 seconds (0.1667 min).
@@ -64,6 +80,7 @@ class SlideshowSettings:
             interval_minutes=round(interval, 2),
             shuffle=bool(self.shuffle),
             auto_off_hours=round(auto_off, 2),
+            disable_auto_off_on_power=_parse_cfg_bool(self.disable_auto_off_on_power),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -131,6 +148,7 @@ def _parse_frame_cfg(path: Path) -> SlideshowSettings:
     interval_minutes = 15.0
     shuffle = False
     auto_off_hours = 0.0
+    disable_auto_off_on_power = True
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
@@ -146,15 +164,18 @@ def _parse_frame_cfg(path: Path) -> SlideshowSettings:
             if key == "interval_seconds":
                 interval_minutes = int(val) / 60.0
             elif key == "shuffle":
-                shuffle = int(val) != 0
+                shuffle = _parse_cfg_bool(val)
             elif key == "auto_off_seconds":
                 auto_off_hours = int(val) / 3600.0
+            elif key == "disable_auto_off_on_power":
+                disable_auto_off_on_power = _parse_cfg_bool(val)
         except ValueError:
             continue
     return SlideshowSettings(
         interval_minutes=interval_minutes,
         shuffle=shuffle,
         auto_off_hours=auto_off_hours,
+        disable_auto_off_on_power=disable_auto_off_on_power,
     ).validate()
 
 
@@ -166,6 +187,7 @@ def _format_frame_cfg(slideshow: SlideshowSettings) -> str:
         f"interval_seconds={interval_sec}\n"
         f"shuffle={1 if s.shuffle else 0}\n"
         f"auto_off_seconds={auto_off_sec}\n"
+        f"disable_auto_off_on_power={1 if s.disable_auto_off_on_power else 0}\n"
     )
 
 
@@ -1005,7 +1027,10 @@ class StudioManager:
         with self._lock:
             merged = self.slideshow.to_dict()
             merged.update(
-                _filter_dict_fields(patch, ("interval_minutes", "shuffle", "auto_off_hours"))
+                _filter_dict_fields(
+                    patch,
+                    ("interval_minutes", "shuffle", "auto_off_hours", "disable_auto_off_on_power"),
+                )
             )
             self.slideshow = SlideshowSettings(**merged).validate()
             self._save_slideshow()

@@ -834,6 +834,8 @@
     $("input-interval-minutes").value = s.interval_minutes;
     $("input-shuffle").checked = Boolean(s.shuffle);
     $("input-auto-off").value = s.auto_off_hours;
+    $("input-disable-auto-off-on-power").checked =
+      s.disable_auto_off_on_power !== undefined ? Boolean(s.disable_auto_off_on_power) : true;
     $("slideshow-modal").classList.remove("hidden");
   }
 
@@ -1178,6 +1180,7 @@
             interval_minutes: parseFloat($("input-interval-minutes").value),
             shuffle: $("input-shuffle").checked,
             auto_off_hours: parseFloat($("input-auto-off").value),
+            disable_auto_off_on_power: $("input-disable-auto-off-on-power").checked,
           }),
         });
         applyState(res.state, appState.selectedId);

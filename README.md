@@ -67,6 +67,7 @@ uvx --from platformio pio run -e xteink_x4 --target upload
 * **Turn ON (from 0 µA power-off):** Press the side **Power** button. Cold boot briefly displays a bottom-right pill with the **firmware version and battery `%`** (`10%` steps via rested LiPo ADC divider on ESP32-C3 X4; `1%` steps via CW2017 fuel gauge on ESP32-S3 X4 Classic / X4 Pro) for 3 seconds before redrawing the clean photo.
 * **Skip to next photo immediately:** Short-tap the side **Power** button (also resets the 15-minute timer).
 * **Turn completely OFF (`0 µA` battery draw):** Hold the side **Power** button for ~1.5 seconds while running.
+* **Auto power-off (optional):** Set **Auto power-off (hours)** in the Studio **Slideshow** modal (`auto_off_seconds` in `frame.cfg`, `0` = stay on 24/7). **Disable auto-off when connected to power** is enabled by default (`disable_auto_off_on_power=1`), keeping the slideshow running while plugged into USB-C unless turned off.
 * **Low-battery indicator:** When unplugged and battery drops to `≤ 20%` (customizable via optional `low_battery_percent=<0..100>` in `frame.cfg`, `0` to disable), a compact battery icon + `%` pill remains in the bottom-right corner across refreshes until recharged.
 
 ## 4. Running Host Tests

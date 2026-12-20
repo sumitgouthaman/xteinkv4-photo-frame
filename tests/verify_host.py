@@ -122,6 +122,7 @@ def _run_studio_tests_in_process(sd_dir: Path) -> None:
     assert (sd_dir / "images").is_dir()
     assert (sd_dir / "processed").is_dir()
     assert (sd_dir / "frame.cfg").is_file()
+    assert "disable_auto_off_on_power=1\n" in (sd_dir / "frame.cfg").read_text(encoding="utf-8")
     assert (sd_dir / "studio_preferences.yaml").is_file()
     assert (sd_dir / "processed" / "per_image_settings.yaml").is_file()
     mgr.shutdown()
@@ -186,6 +187,7 @@ def _run_studio_tests_in_process(sd_dir: Path) -> None:
         assert st["slideshow"]["interval_minutes"] == 20.0
         assert st["slideshow"]["shuffle"] is True
         assert st["slideshow"]["auto_off_hours"] == 2.0
+        assert st["slideshow"]["disable_auto_off_on_power"] is True
 
         # Verify auto-imported images & BMPs
         proc = sd_dir / "processed"
@@ -200,6 +202,8 @@ def _run_studio_tests_in_process(sd_dir: Path) -> None:
         # Verify index HTML served
         index_html = _http_bytes(base_url, "/").decode("utf-8")
         assert "Xteink X4 Studio" in index_html
+        assert "Disable auto-off when connected to power" in index_html
+        assert "input-disable-auto-off-on-power" in index_html
 
         # 4. Upload a new image + duplicate filename deduplication
         buf = io.BytesIO()
@@ -350,15 +354,33 @@ def _run_studio_tests_in_process(sd_dir: Path) -> None:
         assert not (proc / "99_upload_2.bmp").exists()
         assert len(del_res["state"]["images"]) == len(expected_bmps)
 
+        # Verify toggling disable_auto_off_on_power off persists to /frame.cfg
+        off_res = _http_json(
+            base_url,
+            "PATCH",
+            "/api/slideshow",
+            {"disable_auto_off_on_power": False},
+        )
+        assert off_res["slideshow"]["disable_auto_off_on_power"] is False
+        assert "disable_auto_off_on_power=0\n" in (sd_dir / "frame.cfg").read_text(encoding="utf-8")
+
         # Reset slideshow /frame.cfg to default 15m continuous for C++ firmware test
         _http_json(
             base_url,
             "PATCH",
             "/api/slideshow",
-            {"interval_minutes": 15, "shuffle": False, "auto_off_hours": 0},
+            {
+                "interval_minutes": 15,
+                "shuffle": False,
+                "auto_off_hours": 0,
+                "disable_auto_off_on_power": True,
+            },
         )
         cfg_text = (sd_dir / "frame.cfg").read_text(encoding="utf-8")
-        assert cfg_text == "interval_seconds=900\nshuffle=0\nauto_off_seconds=0\n", cfg_text
+        assert (
+            cfg_text
+            == "interval_seconds=900\nshuffle=0\nauto_off_seconds=0\ndisable_auto_off_on_power=1\n"
+        ), cfg_text
 
         # Keep image 0 as 1-bit B&W and remaining as 4-gray so C++ firmware test exercises both paths!
         (proc / "01_portrait.bmp").write_bytes(bw_first)
@@ -949,17 +971,51 @@ int main(int argc, char** argv) {
   assert(extractCompactCornerRegion(usbImg0Frame) == extractCompactCornerRegion(cleanImg0Frame));
   printf("[PASS] External USB power (GPIO20 HIGH) -> low-battery corner warning suppressed.\\n");
 
-  // 5) Auto-off window hit: write auto_off_seconds=900 to /frame.cfg and trigger timer wakeup -> GPIO13 drops LOW (0 uA)!
-  g_mockPinLevel[20] = LOW;
+  // 5a) Default (disable_auto_off_on_power omitted -> true) while on USB power (GPIO20 HIGH):
+  //     repeated timer wakeups past auto_off_seconds must stay running!
+  g_mockPinLevel[20] = HIGH;
   FILE* cfg = fopen((g_sdRootDir + "/frame.cfg").c_str(), "wb");
   assert(cfg != nullptr);
   fputs("interval_seconds=900\\nshuffle=0\\nauto_off_seconds=900\\n", cfg);
   fclose(cfg);
   runOneBootCycle(ESP_SLEEP_WAKEUP_TIMER);
+  assert(g_armedTimerUs == 900ULL * 1000000ULL);
+  assert(g_mockPinLevel[13] == HIGH && g_gpioHold[13]);
+  runOneBootCycle(ESP_SLEEP_WAKEUP_TIMER);
+  assert(g_armedTimerUs == 900ULL * 1000000ULL);
+  assert(g_mockPinLevel[13] == HIGH && g_gpioHold[13]);
+  printf("[PASS] Default auto-off on USB power -> stayed running across timer wakeups past expiry.\\n");
+
+  // 5b) Unplugging USB (GPIO20 LOW) starts a fresh battery countdown (auto_off_seconds=1800, disable_auto_off_on_power=1):
+  //     1st timer wake (900s on battery) stays ON; 2nd timer wake (1800s) drops GPIO13 LOW (0 uA)!
+  cfg = fopen((g_sdRootDir + "/frame.cfg").c_str(), "wb");
+  assert(cfg != nullptr);
+  fputs("interval_seconds=900\\nshuffle=0\\nauto_off_seconds=1800\\ndisable_auto_off_on_power=1\\n", cfg);
+  fclose(cfg);
+  g_mockPinLevel[20] = LOW;
+  runOneBootCycle(ESP_SLEEP_WAKEUP_TIMER);
+  assert(g_armedTimerUs == 900ULL * 1000000ULL);
+  assert(g_mockPinLevel[13] == HIGH && g_gpioHold[13]);
+  runOneBootCycle(ESP_SLEEP_WAKEUP_TIMER);
   assert(g_armedTimerUs == 0);                     // No timer wakeup armed in full power-off
   assert((g_armedGpioMask & (1ULL << 3)) != 0);    // Only physical power button armed
   assert(g_mockPinLevel[13] == LOW && g_gpioHold[13]);
-  printf("[PASS] Auto-off expiry -> GPIO13 battery latch dropped LOW (0 uA shutoff).\\n");
+  printf("[PASS] Unplugging USB -> fresh 1800s battery countdown expired and dropped GPIO13 LOW (0 uA).\\n");
+
+  // 5c) Explicit opt-out (disable_auto_off_on_power=0) while on USB power (GPIO20 HIGH):
+  //     cold boot runs normally, then timer wake past auto_off_seconds=900 shuts off!
+  cfg = fopen((g_sdRootDir + "/frame.cfg").c_str(), "wb");
+  assert(cfg != nullptr);
+  fputs("interval_seconds=900\\nshuffle=0\\nauto_off_seconds=900\\ndisable_auto_off_on_power=0\\n", cfg);
+  fclose(cfg);
+  g_mockPinLevel[20] = HIGH;
+  runOneBootCycle(ESP_SLEEP_WAKEUP_GPIO);
+  assert(g_armedTimerUs == 900ULL * 1000000ULL);
+  runOneBootCycle(ESP_SLEEP_WAKEUP_TIMER);
+  assert(g_armedTimerUs == 0);
+  assert((g_armedGpioMask & (1ULL << 3)) != 0);
+  assert(g_mockPinLevel[13] == LOW && g_gpioHold[13]);
+  printf("[PASS] Explicit disable_auto_off_on_power=0 on USB -> auto-off triggered as configured.\\n");
 
   // 6) Cold boot after shutoff when battery is already low (10% = 3670 mV -> 1835 mV on GPIO0):
   //    Pass 1 shows wide FW + 10% startup badge for 3s; Pass 2 keeps compact 10% low-battery badge!

@@ -1154,6 +1154,7 @@ input[type="number"]:focus {
 .switch-input {
   width: 18px;
   height: 18px;
+  flex-shrink: 0;
   accent-color: var(--graphite);
   cursor: pointer;
 }
