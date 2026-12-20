@@ -18,6 +18,8 @@ Minimal, battery-focused custom firmware and a local `uv` web studio (`studio/`)
 
 ## 1. Manage & Sync Photos with the Local Web Studio
 
+![Xteink X4 Photo Frame Studio](docs/studio.png)
+
 You only need [`uv`](https://docs.astral.sh/uv/) installed — dependencies (`fastapi`, `uvicorn`, `pillow`, `pillow-heif`, `python-multipart`, `pyyaml`) are fetched automatically with zero setup:
 
 ```bash
